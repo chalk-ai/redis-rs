@@ -9,9 +9,9 @@
 //! uniformly selected replica per shard, reducing its steady-state replica
 //! connection fan-out.
 //!
-//! `ZonalReadRoutingStrategy` also keeps a shared `ReadCircuitBreaker` that
-//! routes reads away from replicas that are loading, cut off from their
-//! primary, or not answering, until a probe read succeeds.
+//! `ZonalReadRoutingStrategy` and `UniformRandom` also keep a shared
+//! `ReadCircuitBreaker` that routes reads away from replicas that are loading,
+//! cut off from their primary, or not answering, until a probe read succeeds.
 //!
 //! This module contains the trait definitions for implementing custom
 //! strategies and some built-in strategies.
