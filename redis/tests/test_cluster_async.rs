@@ -1842,6 +1842,73 @@ mod cluster_async {
         assert_eq!(ports.lock().unwrap().clone(), vec![6380, 6381, 6381, 6381]);
     }
 
+    #[test]
+    fn test_async_cluster_uniform_random_circuit_breaker_routes_around_loading_replica() {
+        let name =
+            "test_async_cluster_uniform_random_circuit_breaker_routes_around_loading_replica";
+        let slots_config = vec![MockSlotRange {
+            primary_port: 6379,
+            replica_ports: vec![6380, 6381, 6382],
+            slot_range: 0..16384,
+        }];
+        let ports = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ports_clone = Arc::clone(&ports);
+        // The first replica to see a GET is the connection's selected replica;
+        // it answers every GET with LOADING from then on.
+        let loading_port = Arc::new(AtomicU16::new(0));
+        let loading_port_clone = Arc::clone(&loading_port);
+
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .read_routing_strategy(UniformRandom::new()),
+            name,
+            move |cmd: &[u8], port| {
+                respond_startup_with_replica_using_config(name, cmd, Some(slots_config.clone()))?;
+                if contains_slice(cmd, b"GET") {
+                    ports_clone.lock().unwrap().push(port);
+                    if port != 6379 {
+                        let _ = loading_port_clone.compare_exchange(
+                            0,
+                            port,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                    }
+                    if loading_port_clone.load(Ordering::SeqCst) == port {
+                        return Err(parse_redis_value(
+                            b"-LOADING Redis is loading the dataset in memory\r\n",
+                        ));
+                    }
+                    return Err(Ok(redis_value!("123")));
+                }
+                Ok(())
+            },
+        );
+
+        // The default backoff never waits less than 1.28s.
+        let started = std::time::Instant::now();
+        for _ in 0..3 {
+            let value: Option<i32> = runtime
+                .block_on(cmd("GET").arg("test").query_async(&mut connection))
+                .unwrap();
+            assert_eq!(value, Some(123));
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(1000));
+
+        let loading = loading_port.load(Ordering::SeqCst);
+        let recorded = ports.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 4, "{recorded:?}");
+        assert_eq!(recorded[0], loading);
+        let fallback = recorded[1];
+        assert!(fallback != loading && fallback != 6379, "{recorded:?}");
+        assert_eq!(recorded[1..], [fallback; 3], "{recorded:?}");
+    }
+
     fn test_async_cluster_fan_out(
         name: &'static str,
         command: &'static str,
