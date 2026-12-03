@@ -9,18 +9,16 @@ use crate::cluster_routing::{Route, SlotAddr};
 
 pub(crate) const SLOT_SIZE: u16 = 16384;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SlotMap {
     slots: SlotRangeMap<SlotAddrs>,
     node_availability_zones: HashMap<NodeAddress, ArcStr>,
 }
 
 impl SlotMap {
+    #[cfg(any(feature = "cluster-async", test))]
     pub fn new() -> Self {
-        Self {
-            slots: Default::default(),
-            node_availability_zones: Default::default(),
-        }
+        Self::default()
     }
 
     pub fn from_slots(slots: Vec<SlotRange>) -> Self {
@@ -147,6 +145,10 @@ impl SlotMap {
         self.slots
             .get(slot)
             .map(|addrs| addrs.slot_addr(slot, &route.slot_addr(), strategy))
+    }
+
+    pub(crate) fn primary_for_slot(&self, slot: u16) -> Option<&NodeAddress> {
+        self.slots.get(slot).map(|addrs| &addrs.primary)
     }
 
     pub(crate) fn slot_addr_for_route_excluding(

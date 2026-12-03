@@ -9,6 +9,7 @@ use crate::cluster_handling::NodeAddress;
 use crate::cluster_handling::read_routing::{
     RandomReplicaStrategy, ReadRoutingStrategyFactory, ZonalReadRoutingStrategy,
 };
+use crate::cluster_handling::sync_connection::SharedTopology;
 
 /// A predicate that decides which replicas a `ClusterClient` connects to.
 ///
@@ -65,10 +66,9 @@ use crate::tls::{TlsCertificates, retrieve_tls_certificates};
 ///
 /// Refreshing on *every* MOVED, as this client used to, is pathological during a
 /// resharding: `CLUSTER SLOTS` costs O(slot ranges), the slot map is at its most
-/// fragmented mid-reshard, and every pooled connection pays independently.
-/// Set to [`Duration::ZERO`] via
-/// [`ClusterClientBuilder::min_slot_refresh_interval`] to restore the old
-/// behaviour.
+/// fragmented mid-reshard. Set to [`Duration::ZERO`] via
+/// [`ClusterClientBuilder::min_slot_refresh_interval`] to turn off the
+/// cooldown. Connections from the same client still share in-flight discovery.
 const DEFAULT_MIN_SLOT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Default interval between topology refreshes made while nothing is failing.
@@ -395,9 +395,13 @@ impl ClusterClientBuilder {
             }
         }
 
+        let initial_nodes: Arc<[ConnectionInfo]> = initial_nodes.into();
+        let sync_topology = Arc::new(SharedTopology::new(initial_nodes.clone(), &cluster_params));
         Ok(ClusterClient {
+            #[cfg(feature = "cluster-async")]
             initial_nodes,
             cluster_params,
+            sync_topology,
         })
     }
 
@@ -422,32 +426,28 @@ impl ClusterClientBuilder {
     /// Sets the minimum time between MOVED-triggered `CLUSTER SLOTS` refreshes.
     ///
     /// Defaults to 30 seconds. A MOVED redirect updates the affected slot in the
-    /// local map directly, so this only bounds how often the *whole* map is
-    /// refetched. The actual wait is jittered around this value so that a pool of
-    /// connections created together does not refresh in lockstep.
+    /// shared sync slot map directly, so this only bounds how often the *whole*
+    /// map is refetched. The actual wait is jittered around this value.
     ///
-    /// [`Duration::ZERO`] refreshes on every MOVED, which is the historical
-    /// behaviour and is very expensive against a resharding cluster.
+    /// [`Duration::ZERO`] allows every MOVED to trigger discovery. Concurrent
+    /// discoveries are coalesced across the client's sync connections.
     ///
     /// This does not affect refreshes triggered by anything other than a MOVED.
     /// A node that cannot be reconnected or that answers `CLUSTERDOWN` triggers
-    /// a refresh at most about once a second per connection, and periodic
+    /// a refresh at most about once a second per client, and periodic
     /// refreshes follow [`Self::periodic_topology_refresh`].
     pub fn min_slot_refresh_interval(mut self, interval: Duration) -> ClusterClientBuilder {
         self.builder_params.min_slot_refresh_interval = Some(interval);
         self
     }
 
-    /// Sets how often a sync cluster connection refreshes its topology while
+    /// Sets how often the sync client refreshes its shared topology while
     /// nothing is failing.
     ///
-    /// Defaults to 60 seconds, jittered so pooled connections do not refresh
-    /// together. Without periodic refreshes a connection only learns about
-    /// changes that cause it an error or a redirect, so it never uses a replica
-    /// added after it connected. The refresh runs on a background thread with
-    /// its own connections, started by the first command after the interval
-    /// elapses, so a node that has stopped answering delays the refresh rather
-    /// than that command; a later command installs the result without I/O.
+    /// Defaults to 60 seconds with jitter. The first command after the interval
+    /// elapses starts a background discovery. Any connection from this client
+    /// can use the result once it is published, including to learn about new
+    /// replicas.
     ///
     /// [`Duration::ZERO`] disables periodic refreshes.
     pub fn periodic_topology_refresh(mut self, interval: Duration) -> ClusterClientBuilder {
@@ -805,10 +805,16 @@ impl ClusterClientBuilder {
 }
 
 /// A Redis Cluster client, used to create connections.
+///
+/// Synchronous connections from this client and its clones share cluster
+/// discovery and slot ownership updates. Each connection maintains its own
+/// sockets to the cluster nodes.
 #[derive(Clone)]
 pub struct ClusterClient {
-    initial_nodes: Vec<ConnectionInfo>,
+    #[cfg(feature = "cluster-async")]
+    initial_nodes: Arc<[ConnectionInfo]>,
     cluster_params: ClusterParams,
+    sync_topology: Arc<SharedTopology>,
 }
 
 impl ClusterClient {
@@ -841,11 +847,11 @@ impl ClusterClient {
     ///
     /// An error is returned if there is a failure while creating connections or slots.
     pub fn get_connection(&self) -> RedisResult<cluster::ClusterConnection> {
-        cluster::ClusterConnection::new(self.cluster_params.clone(), self.initial_nodes.clone())
+        self.get_generic_connection()
     }
 
     /// Creates new connections to Redis Cluster nodes with a custom config and returns a
-    /// [`cluster_async::ClusterConnection`].
+    /// [`cluster::ClusterConnection`].
     ///
     /// # Errors
     ///
@@ -854,10 +860,7 @@ impl ClusterClient {
         &self,
         config: cluster::ClusterConfig,
     ) -> RedisResult<cluster::ClusterConnection> {
-        cluster::ClusterConnection::new(
-            self.cluster_params.clone().with_config(config),
-            self.initial_nodes.clone(),
-        )
+        self.get_generic_connection_with_config(config)
     }
 
     /// Creates new connections to Redis Cluster nodes and returns a
@@ -909,7 +912,7 @@ impl ClusterClient {
     where
         C: crate::ConnectionLike + crate::cluster::Connect + Send + 'static,
     {
-        cluster::ClusterConnection::new(self.cluster_params.clone(), self.initial_nodes.clone())
+        cluster::ClusterConnection::new(self.cluster_params.clone(), self.sync_topology.clone())
     }
 
     #[doc(hidden)]
@@ -922,7 +925,7 @@ impl ClusterClient {
     {
         cluster::ClusterConnection::new(
             self.cluster_params.clone().with_config(config),
-            self.initial_nodes.clone(),
+            self.sync_topology.clone(),
         )
     }
 
