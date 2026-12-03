@@ -15,7 +15,8 @@ use std::{
 use redis::{
     ErrorKind, RedisResult, ServerErrorKind, Value,
     cluster::{ClusterClient, ClusterConnection, cluster_pipe},
-    cluster_read_routing::RandomReplicaStrategy,
+    cluster_read_routing::{RandomReplicaStrategy, UniformRandom},
+    cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr},
     cmd, parse_redis_value,
 };
 use support::{
@@ -150,6 +151,114 @@ fn connections_share_moved_from_commands_and_pipelines() {
         assert_eq!(get_port(&mut second, MOVED_KEY), NEW_OWNER);
         assert_eq!(initial_owner_requests.load(Ordering::SeqCst), 1);
         assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn moved_slots_prefer_the_primary_until_discovery_confirms_the_owner() {
+    let previous_replica = 6381;
+    let new_replica = 6382;
+    let moved_slot = 6918;
+    for (name, pipeline) in [
+        ("shared_topology_moved_command_replica", false),
+        ("shared_topology_moved_pipeline_replica", true),
+    ] {
+        let discoveries = Arc::new(AtomicUsize::new(0));
+        let replica_current = Arc::new(AtomicBool::new(false));
+        let moved_slot_requests = Arc::new(Mutex::new(Vec::new()));
+        let _handler = register_mock_cluster(name, {
+            let discoveries = discoveries.clone();
+            let replica_current = replica_current.clone();
+            let moved_slot_requests = moved_slot_requests.clone();
+            move |command, port| {
+                let current = replica_current.load(Ordering::SeqCst);
+                if is_slots(command) {
+                    discoveries.fetch_add(1, Ordering::SeqCst);
+                    let previous_shard = |slot_range| MockSlotRange {
+                        primary_port: INITIAL_OWNER,
+                        replica_ports: vec![previous_replica],
+                        slot_range,
+                    };
+                    let new_shard = |slot_range| MockSlotRange {
+                        primary_port: NEW_OWNER,
+                        replica_ports: vec![new_replica],
+                        slot_range,
+                    };
+                    let mut slots = vec![new_shard(8192..16383)];
+                    if current {
+                        slots.extend([
+                            previous_shard(0..moved_slot - 1),
+                            new_shard(moved_slot..moved_slot),
+                            previous_shard(moved_slot + 1..8191),
+                        ]);
+                    } else {
+                        slots.push(previous_shard(0..8191));
+                    }
+                    return respond_startup_with_replica_using_config(name, command, Some(slots));
+                }
+                respond_startup(name, command)?;
+                if contains_slice(command, b"force-refresh")
+                    && discoveries.load(Ordering::SeqCst) == 1
+                {
+                    return Err(parse_redis_value(b"-MOVED 123\r\n"));
+                }
+                if contains_slice(command, MOVED_KEY.as_bytes()) {
+                    moved_slot_requests.lock().unwrap().push(port);
+                    if port == INITIAL_OWNER || port == previous_replica {
+                        return Err(redirect("MOVED", name));
+                    }
+                    if port == new_replica && !current {
+                        return Err(parse_redis_value(
+                            format!("-MOVED {moved_slot} {name}:{INITIAL_OWNER}\r\n").as_bytes(),
+                        ));
+                    }
+                }
+                Err(Ok(Value::Int(port.into())))
+            }
+        });
+        let factory = ClusterClient::builder([format!("redis://{name}")])
+            .read_routing_strategy(UniformRandom::new())
+            .periodic_topology_refresh(Duration::ZERO)
+            .min_slot_refresh_interval(Duration::from_secs(3600))
+            .retries(2)
+            .build()
+            .unwrap();
+        let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+        let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+
+        if pipeline {
+            let ports: Vec<u16> = cluster_pipe().get(MOVED_KEY).query(&mut first).unwrap();
+            assert_eq!(ports, [NEW_OWNER]);
+        } else {
+            let port: u16 = cmd("SET")
+                .arg(MOVED_KEY)
+                .arg("value")
+                .query(&mut first)
+                .unwrap();
+            assert_eq!(port, NEW_OWNER);
+        }
+
+        // The destination replica still thinks the slot belongs to the previous owner.
+        moved_slot_requests.lock().unwrap().clear();
+        assert_eq!(get_port(&mut second, MOVED_KEY), NEW_OWNER);
+        assert_eq!(*moved_slot_requests.lock().unwrap(), [NEW_OWNER]);
+        assert_eq!(get_port(&mut second, "foo"), new_replica); // Slot 12182 shares the new primary.
+        assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+
+        replica_current.store(true, Ordering::SeqCst);
+        let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::with_key(
+            MOVED_KEY,
+            SlotAddr::ReplicaRequired,
+        )));
+        assert_eq!(
+            second.route_command(cmd("GET").arg(MOVED_KEY), route),
+            Ok(Value::Int(new_replica.into()))
+        );
+        assert_eq!(get_port(&mut second, MOVED_KEY), NEW_OWNER);
+
+        get_port(&mut first, "force-refresh");
+        assert_eq!(discoveries.load(Ordering::SeqCst), 2);
+        assert_eq!(get_port(&mut second, MOVED_KEY), new_replica);
     }
 }
 

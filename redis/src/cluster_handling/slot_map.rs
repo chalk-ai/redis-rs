@@ -8,11 +8,13 @@ use super::slot_range_map::SlotRangeMap;
 use crate::cluster_routing::{Route, SlotAddr};
 
 pub(crate) const SLOT_SIZE: u16 = 16384;
+const SLOT_BITMAP_WORDS: usize = SLOT_SIZE as usize / u64::BITS as usize;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SlotMap {
     slots: SlotRangeMap<SlotAddrs>,
     node_availability_zones: HashMap<NodeAddress, ArcStr>,
+    moved_slots: Option<Box<[u64; SLOT_BITMAP_WORDS]>>,
 }
 
 impl SlotMap {
@@ -29,6 +31,7 @@ impl SlotMap {
         Self {
             slots: map,
             node_availability_zones: Default::default(),
+            moved_slots: None,
         }
     }
 
@@ -57,10 +60,11 @@ impl SlotMap {
     /// source node; recording it here would send that slot's not-yet-migrated
     /// keys to a node that does not serve them.
     pub(crate) fn update_slot(&mut self, slot: u16, primary: NodeAddress) {
+        self.mark_moved_slots([slot]);
         // Replicas are a property of the shard, not of the individual slot: every
-        // range a given primary owns reports the same replica set. Carrying that
-        // set over keeps replica reads working for this slot instead of pinning
-        // them to the primary until the next full refresh. The scan is O(ranges)
+        // range a given primary owns reports the same replica set. Carry it over
+        // for replica-required reads and fallback. Optional reads prefer the
+        // new primary until the next full refresh. The scan is O(ranges)
         // and only runs on a redirect; a denormalised primary→replicas cache
         // would be faster but would have to be kept consistent in every place
         // that builds a map, which is more room for error than it is worth.
@@ -112,6 +116,7 @@ impl SlotMap {
         if updates.is_empty() {
             return;
         }
+        self.mark_moved_slots(updates.keys().copied());
 
         let replicas_by_primary = {
             let updated_primaries: HashSet<_> = updates.values().collect();
@@ -136,15 +141,41 @@ impl SlotMap {
         );
     }
 
+    fn mark_moved_slots(&mut self, slots: impl IntoIterator<Item = u16>) {
+        let moved = self
+            .moved_slots
+            .get_or_insert_with(|| Box::new([0; SLOT_BITMAP_WORDS]));
+        for slot in slots.into_iter().filter(|&slot| slot < SLOT_SIZE) {
+            let slot = u32::from(slot);
+            moved[(slot / u64::BITS) as usize] |= 1 << (slot % u64::BITS);
+        }
+    }
+
+    /// MOVED names the new primary. Its replicas may still redirect to the old
+    /// owner while cluster metadata propagates, so prefer the primary for
+    /// optional reads until discovery replaces the slot map.
+    fn prefer_moved_primary(&self, slot: u16, slot_addr: SlotAddr) -> bool {
+        slot_addr == SlotAddr::ReplicaOptional
+            && self.moved_slots.as_ref().is_some_and(|moved| {
+                let slot = u32::from(slot);
+                moved
+                    .get((slot / u64::BITS) as usize)
+                    .is_some_and(|word| word & (1 << (slot % u64::BITS)) != 0)
+            })
+    }
+
     pub fn slot_addr_for_route(
         &self,
         route: &Route,
         strategy: Option<&dyn ReadRoutingStrategy>,
     ) -> Option<&NodeAddress> {
         let slot = route.slot();
-        self.slots
-            .get(slot)
-            .map(|addrs| addrs.slot_addr(slot, &route.slot_addr(), strategy))
+        let addrs = self.slots.get(slot)?;
+        let slot_addr = route.slot_addr();
+        if self.prefer_moved_primary(slot, slot_addr) {
+            return Some(&addrs.primary);
+        }
+        Some(addrs.slot_addr(slot, &slot_addr, strategy))
     }
 
     pub(crate) fn primary_for_slot(&self, slot: u16) -> Option<&NodeAddress> {
@@ -158,14 +189,18 @@ impl SlotMap {
         excluded_nodes: &[NodeAddress],
     ) -> Option<&NodeAddress> {
         let slot = route.slot();
-        self.slots.get(slot).and_then(|addrs| {
-            addrs.slot_addr_excluding(slot, &route.slot_addr(), strategy, excluded_nodes)
-        })
+        let addrs = self.slots.get(slot)?;
+        let slot_addr = route.slot_addr();
+        if self.prefer_moved_primary(slot, slot_addr) && !excluded_nodes.contains(&addrs.primary) {
+            return Some(&addrs.primary);
+        }
+        addrs.slot_addr_excluding(slot, &slot_addr, strategy, excluded_nodes)
     }
 
     #[cfg(feature = "cluster-async")]
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.moved_slots = None;
     }
 
     pub fn values(&self) -> impl Iterator<Item = &SlotAddrs> {
