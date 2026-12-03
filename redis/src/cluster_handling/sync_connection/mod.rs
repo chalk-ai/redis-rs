@@ -452,12 +452,13 @@ where
             deferred_pipeline_moves: Cell::new(None),
             cluster_params,
         };
-        let discovered = connection.refresh_topology(RefreshReason::Bootstrap)?;
+        let discovered = connection.refresh_topology(RefreshReason::Bootstrap(0))?;
         if !discovered && connection.connections.borrow().is_empty() {
             // A warm factory can outlive all the nodes in its cached snapshot.
-            // Check the seeds before returning a connection with no sockets.
-            connection.create_initial_connections()?;
-            connection.refresh_slots()?;
+            // Retry bootstrap against the seeds if no peer has discovered a
+            // newer topology since we tried to warm this one.
+            connection
+                .refresh_topology(RefreshReason::Bootstrap(connection.warmed_topology.get()))?;
         }
         if connection.connections.borrow().is_empty() {
             return Err(RedisError::from((
@@ -610,11 +611,12 @@ where
     }
 
     fn refresh_topology(&self, reason: RefreshReason) -> RedisResult<bool> {
+        let bootstrap = matches!(reason, RefreshReason::Bootstrap(_));
         let refreshed = match self.topology.begin_refresh(reason) {
             Refresh::Skip => false,
             Refresh::Wait(refresh) => {
                 refresh.wait()?;
-                if reason != RefreshReason::Bootstrap {
+                if !bootstrap {
                     // The next attempt adopts the published map and opens only
                     // the sockets it needs before background warmup catches up.
                     return Ok(true);
@@ -623,7 +625,7 @@ where
             }
             Refresh::Start(refresh) => {
                 let result = (|| {
-                    if reason == RefreshReason::Bootstrap {
+                    if bootstrap {
                         self.create_initial_connections()?;
                     }
                     let mut slots = self.create_new_slots()?;
@@ -643,7 +645,7 @@ where
             }
         };
 
-        if refreshed || reason == RefreshReason::Bootstrap {
+        if refreshed || bootstrap {
             let snapshot = self.topology.snapshot();
             self.adopt_topology(&snapshot);
             let mut nodes: Vec<_> = self.eager_nodes(&snapshot).into_iter().collect();
@@ -715,8 +717,12 @@ where
     }
 
     fn adopt_topology(&self, snapshot: &TopologySnapshot) -> bool {
-        if self.adopted_topology.get().0 == snapshot.generation {
+        let (generation, refresh_generation) = self.adopted_topology.get();
+        if generation == snapshot.generation {
             return false;
+        }
+        if refresh_generation != snapshot.refresh_generation {
+            self.deferred_pipeline_moves.set(None);
         }
         if let Some(strategy) = &self.routing_strategy {
             strategy.on_topology_changed(snapshot.topology().clone());
@@ -1804,7 +1810,23 @@ where
                 } else {
                     match &single_node_routing {
                         SingleNodeRoutingInfo::Random => {
-                            get_random_connection_or_error(&mut connections)
+                            // After joining a refresh, pruning may leave no
+                            // local socket until eager connections are ready.
+                            if connections.is_empty()
+                                && *self.auto_reconnect.borrow()
+                                && let Some(primary) = snapshot
+                                    .slots
+                                    .addresses_for_all_primaries()
+                                    .into_iter()
+                                    .choose(&mut rng())
+                            {
+                                (
+                                    primary.clone(),
+                                    self.get_connection_by_addr(&mut connections, primary),
+                                )
+                            } else {
+                                get_random_connection_or_error(&mut connections)
+                            }
                         }
                         SingleNodeRoutingInfo::SpecificNode(route) => {
                             if READ_FALLBACK && self.uses_read_fallback(route) {
@@ -2227,13 +2249,17 @@ where
             .collect();
         if !relevant.is_empty() {
             let current = self.topology.snapshot();
+            if current.refresh_generation != deferred.snapshot.refresh_generation {
+                return;
+            }
             relevant.retain(|&slot, address| {
                 let owner = current.slots.primary_for_slot(slot);
                 owner != Some(&*address) && owner == deferred.snapshot.slots.primary_for_slot(slot)
             });
-            // Use the snapshot that saw the MOVED when committing the hint.
-            // The owner might have changed again while the target was dialed.
-            self.publish_pipeline_moves(&deferred.snapshot, relevant);
+            self.validate_pipeline_moves(&mut relevant);
+            // A full discovery may also finish while a target is being dialed.
+            self.topology
+                .record_deferred_moved(&deferred.snapshot, relevant);
         }
         if !deferred.hints.is_empty() {
             self.deferred_pipeline_moves.set(Some(deferred));
@@ -2241,10 +2267,9 @@ where
     }
 
     /// Validate each destination once after draining all pipeline replies.
-    fn publish_pipeline_moves(
+    fn validate_pipeline_moves(
         &self,
-        snapshot: &TopologySnapshot,
-        mut hints: HashMap<u16, NodeAddress>,
+        hints: &mut HashMap<u16, NodeAddress>,
     ) -> HashMap<NodeAddress, RedisError> {
         let mut targets = HashMap::new();
         for address in hints.values() {
@@ -2257,7 +2282,6 @@ where
             .filter_map(|(address, result)| result.err().map(|err| (address.clone(), err)))
             .collect();
         hints.retain(|_, address| !unreachable.contains_key(address));
-        self.topology.record_moved(snapshot, hints);
         unreachable
     }
 
@@ -2392,7 +2416,8 @@ where
             return Err(err);
         }
 
-        let failed_redirects = self.publish_pipeline_moves(snapshot, moved_hints);
+        let failed_redirects = self.validate_pipeline_moves(&mut moved_hints);
+        self.topology.record_moved(snapshot, moved_hints);
         let auto_reconnect = *self.auto_reconnect.borrow();
         if let Some(err) = pending
             .iter()

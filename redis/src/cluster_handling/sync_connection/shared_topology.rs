@@ -113,12 +113,13 @@ impl SharedTopology {
             return Refresh::Skip;
         }
         let mut state = self.state.lock().unwrap();
-        if reason == RefreshReason::Bootstrap && state.snapshot.refresh_generation != 0 {
+        if matches!(reason, RefreshReason::Bootstrap(observed) if state.snapshot.refresh_generation != observed)
+        {
             return Refresh::Skip;
         }
         if let Some(waiter) = &state.foreground {
             return match reason {
-                RefreshReason::Bootstrap | RefreshReason::Required | RefreshReason::Error => {
+                RefreshReason::Bootstrap(_) | RefreshReason::Required | RefreshReason::Error => {
                     Refresh::Wait(Arc::clone(waiter))
                 }
                 RefreshReason::Moved | RefreshReason::Periodic => Refresh::Skip,
@@ -132,7 +133,7 @@ impl SharedTopology {
 
         let now = self.created_at.elapsed();
         let due = match reason {
-            RefreshReason::Bootstrap | RefreshReason::Required => true,
+            RefreshReason::Bootstrap(_) | RefreshReason::Required => true,
             RefreshReason::Moved => now >= state.next_moved_refresh,
             RefreshReason::Error => now >= state.next_error_refresh,
             RefreshReason::Periodic => state.next_periodic_refresh.is_some_and(|next| now >= next),
@@ -173,6 +174,25 @@ impl SharedTopology {
         observed: &TopologySnapshot,
         hints: impl IntoIterator<Item = (u16, NodeAddress)>,
     ) {
+        self.apply_moved_hints(observed, hints, false);
+    }
+
+    /// A successful full discovery can supersede a hint while its target is
+    /// being checked, even when the discovered owner is unchanged.
+    pub(super) fn record_deferred_moved(
+        &self,
+        observed: &TopologySnapshot,
+        hints: impl IntoIterator<Item = (u16, NodeAddress)>,
+    ) {
+        self.apply_moved_hints(observed, hints, true);
+    }
+
+    fn apply_moved_hints(
+        &self,
+        observed: &TopologySnapshot,
+        hints: impl IntoIterator<Item = (u16, NodeAddress)>,
+        require_current_refresh: bool,
+    ) {
         let mut updates: Vec<_> = hints.into_iter().collect();
         if updates.is_empty() {
             return;
@@ -180,6 +200,9 @@ impl SharedTopology {
 
         let mut state = self.state.lock().unwrap();
         let current = &state.snapshot;
+        if require_current_refresh && current.refresh_generation != observed.refresh_generation {
+            return;
+        }
         updates.retain(|(slot, addr)| {
             let owner = current.slots.primary_for_slot(*slot);
             *slot < SLOT_SIZE
@@ -229,7 +252,8 @@ fn refresh_deadline(now: Duration, interval: Duration, jitter: Range<f64>) -> Du
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum RefreshReason {
-    Bootstrap,
+    /// The caller's observed full-refresh generation, or zero at first bootstrap.
+    Bootstrap(u64),
     Required,
     Moved,
     Error,
@@ -356,6 +380,38 @@ mod tests {
     }
 
     #[test]
+    fn warm_bootstrap_prevents_deferred_moves_from_the_previous_refresh() {
+        let shared = Arc::new(SharedTopology::new(
+            Arc::default(),
+            &ClusterParams::default(),
+        ));
+        let initial = NodeAddress::new("localhost", 6379);
+        let target = NodeAddress::new("localhost", 6380);
+        let Refresh::Start(bootstrap) = shared.begin_refresh(RefreshReason::Bootstrap(0)) else {
+            panic!("expected bootstrap discovery");
+        };
+        bootstrap.finish(Ok(slots(&initial))).unwrap();
+        let observed = shared.snapshot();
+
+        // Discovery finishes while the caller checks that the deferred target
+        // is reachable. The discovered owner happens to be the same.
+        let reason = RefreshReason::Bootstrap(observed.refresh_generation);
+        let Refresh::Start(recovery) = shared.begin_refresh(reason) else {
+            panic!("expected warm bootstrap discovery");
+        };
+        recovery.finish(Ok(slots(&initial))).unwrap();
+        assert!(matches!(shared.begin_refresh(reason), Refresh::Skip));
+
+        let generation = shared.generation();
+        shared.record_deferred_moved(&observed, [(0, target.clone())]);
+        assert_eq!(shared.generation(), generation);
+        assert_eq!(shared.snapshot().slots.primary_for_slot(0), Some(&initial));
+
+        shared.record_moved(&observed, [(0, target.clone())]);
+        assert_eq!(shared.snapshot().slots.primary_for_slot(0), Some(&target));
+    }
+
+    #[test]
     fn failed_recovery_supersedes_periodic_discovery() {
         let shared = Arc::new(SharedTopology::new(
             Arc::default(),
@@ -365,7 +421,7 @@ mod tests {
             },
         ));
         let initial = NodeAddress::new("localhost", 6379);
-        let Refresh::Start(bootstrap) = shared.begin_refresh(RefreshReason::Bootstrap) else {
+        let Refresh::Start(bootstrap) = shared.begin_refresh(RefreshReason::Bootstrap(0)) else {
             panic!("expected bootstrap discovery");
         };
         bootstrap.finish(Ok(slots(&initial))).unwrap();
@@ -415,7 +471,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let Refresh::Start(bootstrap) = shared.begin_refresh(RefreshReason::Bootstrap) else {
+        let Refresh::Start(bootstrap) = shared.begin_refresh(RefreshReason::Bootstrap(0)) else {
             panic!("expected bootstrap discovery");
         };
         bootstrap

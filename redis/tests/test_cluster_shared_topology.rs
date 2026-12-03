@@ -219,10 +219,9 @@ fn in_flight_refresh_preserves_a_newer_moved() {
     assert_eq!(initial_owner_requests.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn sibling_waits_for_in_flight_failover_discovery() {
-    let name = "shared_topology_failover_wait";
+fn check_sibling_failover(name: &'static str, random_routing: bool) {
     let discoveries = Arc::new(AtomicUsize::new(0));
+    let surviving_owner = 6381;
     let (started, started_rx) = mpsc::channel();
     let (sibling_failed, sibling_failed_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
@@ -232,23 +231,29 @@ fn sibling_waits_for_in_flight_failover_discovery() {
         move |command, port| {
             if is_slots(command) {
                 return match discoveries.fetch_add(1, Ordering::SeqCst) {
-                    0 => slots_for_owner(name, command, INITIAL_OWNER),
+                    0 => slots_for_owner(name, command, NEW_OWNER),
                     1 => {
                         started.send(()).unwrap();
                         release_rx.lock().unwrap().recv_timeout(HOLD).unwrap();
-                        slots_for_owner(name, command, NEW_OWNER)
+                        slots_for_owner(name, command, surviving_owner)
                     }
-                    _ => slots_for_owner(name, command, NEW_OWNER),
+                    _ => slots_for_owner(name, command, surviving_owner),
                 };
             }
             respond_startup(name, command)?;
-            if port == INITIAL_OWNER {
+            if port == NEW_OWNER {
                 if contains_slice(command, b"sibling{test}") {
                     sibling_failed.send(()).unwrap();
+                    if random_routing {
+                        return Err(Err(std::io::Error::from(
+                            std::io::ErrorKind::ConnectionReset,
+                        )
+                        .into()));
+                    }
                 }
                 Err(parse_redis_value(b"-CLUSTERDOWN failover in progress\r\n"))
             } else {
-                assert_eq!(port, NEW_OWNER);
+                assert_eq!(port, surviving_owner);
                 Err(Ok(Value::Int(port.into())))
             }
         }
@@ -262,6 +267,8 @@ fn sibling_waits_for_in_flight_failover_discovery() {
         .unwrap();
     let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
     let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+    take_connect_attempts(name);
+    set_connect_errors(name, [NEW_OWNER]);
     // The error refresh floor after bootstrap is at most 1.5 seconds.
     thread::sleep(Duration::from_millis(1600));
 
@@ -270,8 +277,9 @@ fn sibling_waits_for_in_flight_failover_discovery() {
         started_rx.recv_timeout(WAIT).unwrap();
         let (completed, completed_rx) = mpsc::channel();
         scope.spawn(move || {
+            let command = if random_routing { "ECHO" } else { "GET" };
             completed
-                .send(cmd("GET").arg("sibling{test}").query::<u16>(&mut second))
+                .send(cmd(command).arg("sibling{test}").query::<u16>(&mut second))
                 .unwrap();
         });
         sibling_failed_rx.recv_timeout(WAIT).unwrap();
@@ -279,10 +287,24 @@ fn sibling_waits_for_in_flight_failover_discovery() {
         release.send(()).unwrap();
 
         assert!(matches!(early, Err(RecvTimeoutError::Timeout)), "{early:?}");
-        assert_eq!(completed_rx.recv_timeout(WAIT).unwrap(), Ok(NEW_OWNER));
-        assert_eq!(failover.join().unwrap(), NEW_OWNER);
+        assert_eq!(
+            completed_rx.recv_timeout(WAIT).unwrap(),
+            Ok(surviving_owner)
+        );
+        assert_eq!(failover.join().unwrap(), surviving_owner);
     });
     assert_eq!(discoveries.load(Ordering::SeqCst), 2);
+    assert!(!take_connect_attempts(name).contains(&INITIAL_OWNER));
+}
+
+#[test]
+fn sibling_waits_for_in_flight_failover_discovery() {
+    check_sibling_failover("shared_topology_failover_wait", false);
+}
+
+#[test]
+fn random_route_uses_the_new_primary_after_joining_a_failed_connection_recovery() {
+    check_sibling_failover("shared_topology_random_failover_wait", true);
 }
 
 #[test]
@@ -411,6 +433,57 @@ fn exhausted_pipeline_defers_validating_moved_until_its_next_request() {
 }
 
 #[test]
+fn full_discovery_supersedes_a_deferred_pipeline_move_to_another_owner() {
+    let name = "shared_topology_deferred_move_after_discovery";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        let pipeline_attempts = AtomicUsize::new(0);
+        move |command, port| {
+            if is_slots(command) {
+                discoveries.fetch_add(1, Ordering::SeqCst);
+            }
+            respond_startup(name, command)?;
+            if contains_slice(command, b"redirect{test}") {
+                return if pipeline_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(parse_redis_value(b"-TRYAGAIN migration in progress\r\n"))
+                } else {
+                    Err(redirect("MOVED", name))
+                };
+            }
+            if contains_slice(command, b"force-refresh") && discoveries.load(Ordering::SeqCst) == 1
+            {
+                return Err(parse_redis_value(b"-MOVED 123\r\n"));
+            }
+            Err(Ok(Value::Int(port.into())))
+        }
+    });
+    let factory = ClusterClient::builder([format!("redis://{name}")])
+        .periodic_topology_refresh(Duration::ZERO)
+        .min_slot_refresh_interval(Duration::from_secs(3600))
+        .retries(1)
+        .min_retry_wait(1)
+        .max_retry_wait(1)
+        .build()
+        .unwrap();
+    let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+    let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+    take_connect_attempts(name);
+
+    let error = cluster_pipe()
+        .get("redirect{test}")
+        .query::<Vec<u16>>(&mut first)
+        .unwrap_err();
+    assert_eq!(error.kind(), ServerErrorKind::Moved.into());
+    assert!(take_connect_attempts(name).is_empty());
+
+    assert_eq!(get_port(&mut second, "force-refresh"), INITIAL_OWNER);
+    assert_eq!(discoveries.load(Ordering::SeqCst), 2);
+    assert_eq!(get_port(&mut first, MOVED_KEY), INITIAL_OWNER);
+    assert!(take_connect_attempts(name).is_empty());
+}
+
+#[test]
 fn moved_to_closed_mapped_target_does_not_reconnect_when_disabled() {
     let name = "shared_topology_closed_redirect";
     let _handler = register_mock_cluster(name, move |command, port| {
@@ -496,24 +569,27 @@ fn cold_discovery_with_no_usable_nodes_does_not_repeat_discovery() {
 }
 
 #[test]
-fn warm_factory_refreshes_from_seeds_when_cached_nodes_are_unreachable() {
+fn concurrent_warm_connections_share_seed_recovery_and_eagerly_open_the_new_owner() {
     let name = "shared_topology_warm_unreachable";
     let discoveries = Arc::new(AtomicUsize::new(0));
-    let failover = Arc::new(AtomicBool::new(false));
     let surviving_owner = 6381;
+    let (started, started_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
     let _handler = register_mock_cluster(name, {
         let discoveries = discoveries.clone();
-        let failover = failover.clone();
         move |command, port| {
             if is_slots(command) {
                 assert_eq!(port, INITIAL_OWNER);
-                discoveries.fetch_add(1, Ordering::SeqCst);
-                let owner = if failover.load(Ordering::SeqCst) {
-                    surviving_owner
-                } else {
-                    NEW_OWNER
+                return match discoveries.fetch_add(1, Ordering::SeqCst) {
+                    0 => slots_for_owner(name, command, NEW_OWNER),
+                    1 => {
+                        started.send(()).unwrap();
+                        release_rx.lock().unwrap().recv_timeout(HOLD).unwrap();
+                        slots_for_owner(name, command, surviving_owner)
+                    }
+                    _ => slots_for_owner(name, command, surviving_owner),
                 };
-                return slots_for_owner(name, command, owner);
             }
             respond_startup(name, command)?;
             Err(Ok(Value::Int(port.into())))
@@ -524,10 +600,50 @@ fn warm_factory_refreshes_from_seeds_when_cached_nodes_are_unreachable() {
     assert_eq!(get_port(&mut first, MOVED_KEY), NEW_OWNER);
     assert_eq!(discoveries.load(Ordering::SeqCst), 1);
 
+    take_connect_attempts(name);
     set_connect_errors(name, [NEW_OWNER]);
-    failover.store(true, Ordering::SeqCst);
-    let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
-    assert_eq!(get_port(&mut second, MOVED_KEY), surviving_owner);
+    let mut attempts = thread::scope(|scope| {
+        let recovering = scope.spawn(|| factory.get_generic_connection::<MockConnection>());
+        started_rx.recv_timeout(WAIT).unwrap();
+        let following = scope.spawn(|| factory.get_generic_connection::<MockConnection>());
+        let mut attempts = take_connect_attempts(name);
+        let deadline = Instant::now() + WAIT;
+        while attempts.iter().filter(|&&port| port == NEW_OWNER).count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "both dials of the cached owner did not occur"
+            );
+            thread::sleep(Duration::from_millis(1));
+            attempts.extend(take_connect_attempts(name));
+        }
+        release.send(()).unwrap();
+
+        for mut connection in [
+            recovering.join().unwrap().unwrap(),
+            following.join().unwrap().unwrap(),
+        ] {
+            let ports: Vec<_> = connection
+                .connected_node_addresses()
+                .iter()
+                .map(|node| node.port())
+                .collect();
+            assert_eq!(ports, [surviving_owner]);
+            assert_eq!(get_port(&mut connection, MOVED_KEY), surviving_owner);
+        }
+        attempts.extend(take_connect_attempts(name));
+        attempts
+    });
+    attempts.sort_unstable();
+    assert_eq!(
+        attempts,
+        [
+            INITIAL_OWNER,
+            NEW_OWNER,
+            NEW_OWNER,
+            surviving_owner,
+            surviving_owner
+        ]
+    );
     assert_eq!(get_port(&mut first, MOVED_KEY), surviving_owner);
     assert_eq!(discoveries.load(Ordering::SeqCst), 2);
 }
