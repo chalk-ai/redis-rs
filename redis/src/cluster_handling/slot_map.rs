@@ -222,16 +222,18 @@ impl SlotMap {
         }
 
         let mut builders: Vec<ShardBuilder> = Vec::new();
+        let mut by_primary = HashMap::new();
         for (start, end, addrs) in self.slots.iter() {
-            if let Some(b) = builders.iter_mut().find(|b| b.primary == addrs.primary) {
-                b.slot_ranges.push((start, end));
-            } else {
+            let index = *by_primary.entry(&addrs.primary).or_insert_with(|| {
+                let index = builders.len();
                 builders.push(ShardBuilder {
                     primary: addrs.primary.clone(),
-                    slot_ranges: vec![(start, end)],
+                    slot_ranges: Vec::new(),
                     replicas: addrs.replicas.clone(),
                 });
-            }
+                index
+            });
+            builders[index].slot_ranges.push((start, end));
         }
 
         ClusterTopology::from_shards_with_node_availability_zones(

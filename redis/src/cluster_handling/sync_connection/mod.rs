@@ -62,7 +62,7 @@
 //! });
 //! let _: redis::Value = connection.route_command(&redis::cmd("PING"), routing_info).unwrap();
 //! ```
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -101,7 +101,7 @@ use crate::cluster_routing::{
 use crate::cmd::{Cmd, cmd};
 use crate::commands::is_readonly_cmd;
 use crate::connection::{Connection, ConnectionLike, connect};
-use crate::errors::{ErrorKind, RedisError, RetryMethod};
+use crate::errors::{ErrorKind, RedisError, RetryMethod, closed_connection_error};
 use crate::parser::parse_redis_value;
 use crate::types::{HashMap, RedisResult, Value};
 use pipeline::UNROUTABLE_ERROR;
@@ -348,6 +348,7 @@ impl ClusterConfig {
 /// as well as common parameters for connecting to nodes and executing commands.
 pub struct ClusterConnection<C = Connection> {
     topology: Arc<SharedTopology>,
+    cached_topology: RefCell<Arc<TopologySnapshot>>,
     connections: RefCell<HashMap<NodeAddress, C>>,
     auto_reconnect: RefCell<bool>,
     read_timeout: RefCell<Option<Duration>>,
@@ -363,6 +364,7 @@ pub struct ClusterConnection<C = Connection> {
     /// The last full discovery for which this connection prepared eager sockets.
     warmed_topology: Cell<u64>,
     pending_connections: RefCell<Option<PendingConnections<C>>>,
+    deferred_pipeline_moves: Cell<Option<DeferredPipelineMoves>>,
     cluster_params: ClusterParams,
 }
 
@@ -370,6 +372,11 @@ struct PendingConnections<C> {
     refresh_generation: u64,
     timeouts: (Option<Duration>, Option<Duration>),
     result: mpsc::Receiver<HashMap<NodeAddress, C>>,
+}
+
+struct DeferredPipelineMoves {
+    snapshot: Arc<TopologySnapshot>,
+    hints: HashMap<u16, NodeAddress>,
 }
 
 impl<C> ClusterConnection<C> {
@@ -430,6 +437,7 @@ where
                 .is_some_and(ReadRoutingStrategy::supports_read_fallback);
 
         let connection = Self {
+            cached_topology: RefCell::new(topology.snapshot()),
             topology,
             connections: RefCell::new(HashMap::new()),
             auto_reconnect: RefCell::new(true),
@@ -441,20 +449,21 @@ where
             adopted_topology: Cell::new((0, 0)),
             warmed_topology: Cell::new(0),
             pending_connections: RefCell::new(None),
+            deferred_pipeline_moves: Cell::new(None),
             cluster_params,
         };
-        connection.refresh_topology(RefreshReason::Bootstrap)?;
-        if connection.connections.borrow().is_empty() {
+        let discovered = connection.refresh_topology(RefreshReason::Bootstrap)?;
+        if !discovered && connection.connections.borrow().is_empty() {
             // A warm factory can outlive all the nodes in its cached snapshot.
             // Check the seeds before returning a connection with no sockets.
             connection.create_initial_connections()?;
             connection.refresh_slots()?;
-            if connection.connections.borrow().is_empty() {
-                return Err(RedisError::from((
-                    ErrorKind::ClusterConnectionNotFound,
-                    "No usable connections to Redis Cluster nodes",
-                )));
-            }
+        }
+        if connection.connections.borrow().is_empty() {
+            return Err(RedisError::from((
+                ErrorKind::ClusterConnectionNotFound,
+                "No usable connections to Redis Cluster nodes",
+            )));
         }
 
         Ok(connection)
@@ -605,6 +614,11 @@ where
             Refresh::Skip => false,
             Refresh::Wait(refresh) => {
                 refresh.wait()?;
+                if reason != RefreshReason::Bootstrap {
+                    // The next attempt adopts the published map and opens only
+                    // the sockets it needs before background warmup catches up.
+                    return Ok(true);
+                }
                 true
             }
             Refresh::Start(refresh) => {
@@ -675,10 +689,13 @@ where
             });
     }
 
-    /// Adopt one immutable map for a routing attempt. Strategy state follows the
-    /// same snapshot, and removed nodes can be pruned without network I/O.
-    fn routing_snapshot(&self) -> Arc<TopologySnapshot> {
-        let snapshot = self.topology.snapshot();
+    /// Borrow the cached snapshot for one routing attempt. Only a publication
+    /// takes the shared lock, and the hot path borrows the Arc without cloning it.
+    fn routing_snapshot(&self) -> Ref<'_, Arc<TopologySnapshot>> {
+        if self.cached_topology.borrow().generation != self.topology.generation() {
+            *self.cached_topology.borrow_mut() = self.topology.snapshot();
+        }
+        let snapshot = self.cached_topology.borrow();
         let (_, previous_refresh) = self.adopted_topology.get();
         if self.adopt_topology(&snapshot) {
             let mut connections = self.connections.borrow_mut();
@@ -1351,6 +1368,9 @@ where
     fn acquire_redirect_target(&self, addr: &NodeAddress) -> RedisResult<()> {
         let mut connections = self.connections.borrow_mut();
         if connections.get(addr).is_some_and(|conn| !conn.is_open()) {
+            if !*self.auto_reconnect.borrow() {
+                return Err(closed_connection_error());
+            }
             connections.remove(addr);
             self.notify_connections_changed(&connections);
         }
@@ -1454,6 +1474,13 @@ where
     }
 
     fn execute_on_all_nodes(&self, input: Input) -> Vec<RedisResult<(NodeAddress, Value)>> {
+        let addresses = self
+            .routing_snapshot()
+            .slots
+            .addresses_for_all_nodes()
+            .into_iter()
+            .cloned()
+            .collect();
         let preserved_connections = self.routing_strategy.as_ref().map(|_| {
             self.connections
                 .borrow()
@@ -1461,13 +1488,6 @@ where
                 .cloned()
                 .collect::<HashSet<_>>()
         });
-        let snapshot = self.routing_snapshot();
-        let addresses = snapshot
-            .slots
-            .addresses_for_all_nodes()
-            .into_iter()
-            .cloned()
-            .collect();
         let results = self.execute_on_all(input, addresses);
         if let Some(preserved_connections) = preserved_connections {
             self.prune_to_eager_connections(&preserved_connections);
@@ -1491,8 +1511,8 @@ where
     }
 
     fn execute_on_all_primaries(&self, input: Input) -> Vec<RedisResult<(NodeAddress, Value)>> {
-        let snapshot = self.routing_snapshot();
-        let addresses = snapshot
+        let addresses = self
+            .routing_snapshot()
             .slots
             .addresses_for_all_primaries()
             .into_iter()
@@ -1521,6 +1541,7 @@ where
                 let cmd =
                     crate::cluster_routing::command_for_multi_slot_indices(&input, indices.iter());
                 let response = if self.uses_read_fallback(route) {
+                    drop(snapshot);
                     let routing = Some(RoutingInfo::SingleNode(
                         SingleNodeRoutingInfo::SpecificNode(*route),
                     ));
@@ -1536,7 +1557,11 @@ where
                     if let Err(err) = &response
                         && matches!(err.retry_method(), RetryMethod::MovedRedirect)
                         && let Some((slot, target)) = moved_target(err)
-                        && self.acquire_redirect_target(&target).is_ok()
+                        && self
+                            .connections
+                            .borrow()
+                            .get(&target)
+                            .is_some_and(C::is_open)
                     {
                         self.topology.record_moved(&snapshot, [(slot, target)]);
                     }
@@ -1671,6 +1696,21 @@ where
     #[allow(clippy::unnecessary_unwrap)]
     fn request(&self, input: Input, route_option: Option<RoutingInfo>) -> RedisResult<Output> {
         self.refresh_slots_if_due();
+        self.apply_deferred_pipeline_moves(|| {
+            let (single, multiple) = match &route_option {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    (Some(route.slot()), &[][..])
+                }
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::MultiSlot((routes, _)),
+                    _,
+                ))) => (None, routes.as_slice()),
+                _ => (None, &[][..]),
+            };
+            single
+                .into_iter()
+                .chain(multiple.iter().map(|(route, _)| route.slot()))
+        });
         if self.read_fallback_enabled {
             self.request_inner::<true, false>(input, route_option, None)
         } else {
@@ -1857,7 +1897,8 @@ where
                                     // slot's new owner. Connect before publishing the
                                     // hint so an unreachable target cannot poison the
                                     // shared map for later requests.
-                                    pending_moved_hint = Some((snapshot, slot, addr.clone()));
+                                    pending_moved_hint =
+                                        Some((Arc::clone(&snapshot), slot, addr.clone()));
                                     redirected = Some(Redirect::Moved(addr));
                                 }
                                 None => {
@@ -1969,6 +2010,15 @@ where
     /// round trip per node rather than `N` sequential single-command requests.
     fn send_recv_and_retry_cmds(&self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
         self.refresh_slots_if_due();
+        self.apply_deferred_pipeline_moves(|| {
+            cmds.iter()
+                .filter_map(|cmd| match RoutingInfo::for_routable(cmd) {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                        Some(route.slot())
+                    }
+                    _ => None,
+                })
+        });
         // Vector to hold the results, pre-populated with `Nil` values. This allows the original
         // cmd ordering to be re-established by inserting the response directly into the result
         // vector (e.g., results[10] = response).
@@ -2029,6 +2079,7 @@ where
                     // from the initial pipeline were returned to the caller.
                     return Err(failure.error.clone());
                 }
+                drop(snapshot);
                 self.refresh_slots()?;
                 for failure in single_retries {
                     let retry_idx = failure.pending.idx;
@@ -2070,7 +2121,7 @@ where
     fn give_up_pipeline(
         &self,
         failed: Vec<PipelineCmdFailure>,
-        snapshot: &TopologySnapshot,
+        snapshot: &Arc<TopologySnapshot>,
     ) -> RedisError {
         let mut moved_hints = HashMap::new();
         let mut conflicting_moved_slots = HashSet::new();
@@ -2086,7 +2137,7 @@ where
                 );
             }
         }
-        self.publish_pipeline_moves(snapshot, moved_hints);
+        self.remember_terminal_pipeline_moves(snapshot, moved_hints);
 
         failed
             .into_iter()
@@ -2126,6 +2177,69 @@ where
         }
     }
 
+    fn remember_terminal_pipeline_moves(
+        &self,
+        snapshot: &Arc<TopologySnapshot>,
+        mut hints: HashMap<u16, NodeAddress>,
+    ) {
+        if hints.is_empty() {
+            return;
+        }
+        let mut verified = Vec::new();
+        {
+            let connections = self.connections.borrow();
+            hints.retain(|&slot, address| {
+                if connections.get(address).is_some_and(C::is_open) {
+                    verified.push((slot, address.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.topology.record_moved(snapshot, verified);
+        // An exhausted pipeline must return without dialing new destinations.
+        // Retain the latest failed batch's unverified hints locally until
+        // another request uses those slots.
+        if !hints.is_empty() && *self.auto_reconnect.borrow() {
+            self.deferred_pipeline_moves
+                .set(Some(DeferredPipelineMoves {
+                    snapshot: Arc::clone(snapshot),
+                    hints,
+                }));
+        }
+    }
+
+    fn apply_deferred_pipeline_moves<I: IntoIterator<Item = u16>>(
+        &self,
+        request_slots: impl FnOnce() -> I,
+    ) {
+        let Some(mut deferred) = self.deferred_pipeline_moves.take() else {
+            return;
+        };
+        if !*self.auto_reconnect.borrow() {
+            return;
+        }
+
+        let mut relevant: HashMap<_, _> = request_slots()
+            .into_iter()
+            .filter_map(|slot| deferred.hints.remove(&slot).map(|address| (slot, address)))
+            .collect();
+        if !relevant.is_empty() {
+            let current = self.topology.snapshot();
+            relevant.retain(|&slot, address| {
+                let owner = current.slots.primary_for_slot(slot);
+                owner != Some(&*address) && owner == deferred.snapshot.slots.primary_for_slot(slot)
+            });
+            // Use the snapshot that saw the MOVED when committing the hint.
+            // The owner might have changed again while the target was dialed.
+            self.publish_pipeline_moves(&deferred.snapshot, relevant);
+        }
+        if !deferred.hints.is_empty() {
+            self.deferred_pipeline_moves.set(Some(deferred));
+        }
+    }
+
     /// Validate each destination once after draining all pipeline replies.
     fn publish_pipeline_moves(
         &self,
@@ -2162,7 +2276,7 @@ where
         failed: Vec<PipelineCmdFailure>,
         retries: u32,
         refresh_after_connect_failure: bool,
-        snapshot: &TopologySnapshot,
+        snapshot: &Arc<TopologySnapshot>,
     ) -> RedisResult<Vec<PendingCmd>> {
         let mut pending = Vec::with_capacity(failed.len());
         let mut refresh_now = false;
@@ -2273,18 +2387,22 @@ where
             }
         }
 
+        if let Some(err) = terminal_error {
+            self.remember_terminal_pipeline_moves(snapshot, moved_hints);
+            return Err(err);
+        }
+
         let failed_redirects = self.publish_pipeline_moves(snapshot, moved_hints);
-        if !*self.auto_reconnect.borrow() && !failed_redirects.is_empty() {
-            return Err(terminal_error.unwrap_or_else(|| {
-                pending
-                    .iter()
-                    .find_map(|cmd| match &cmd.redirect {
-                        Some(Redirect::Moved(addr)) => failed_redirects.get(addr),
-                        _ => None,
-                    })
-                    .expect("failed MOVED destination has a pending command")
-                    .clone()
-            }));
+        let auto_reconnect = *self.auto_reconnect.borrow();
+        if let Some(err) = pending
+            .iter()
+            .filter_map(|cmd| match &cmd.redirect {
+                Some(Redirect::Moved(addr)) => failed_redirects.get(addr),
+                _ => None,
+            })
+            .find(|err| !auto_reconnect || matches!(err.retry_method(), RetryMethod::NoRetry))
+        {
+            return Err(err.clone());
         }
         let mut unreachable_redirect_targets =
             self.recover_pipeline_connections(&reconnect, &reconnect_from_initial);
@@ -2300,10 +2418,6 @@ where
                 cmd.unpin_if_target_in(&unreachable_redirect_targets);
             }
             refresh_now = true;
-        }
-
-        if let Some(err) = terminal_error {
-            return Err(err);
         }
 
         if refresh_now {
@@ -2633,7 +2747,7 @@ impl<C: Connect + ConnectionLike + Send + 'static> ConnectionLike for ClusterCon
     }
 
     fn check_connection(&mut self) -> bool {
-        self.routing_snapshot();
+        drop(self.routing_snapshot());
         let mut connections = self.connections.borrow_mut();
         for conn in connections.values_mut() {
             if !conn.check_connection() {

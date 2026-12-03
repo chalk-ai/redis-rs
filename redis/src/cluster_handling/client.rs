@@ -395,11 +395,8 @@ impl ClusterClientBuilder {
             }
         }
 
-        let initial_nodes: Arc<[ConnectionInfo]> = initial_nodes.into();
-        let sync_topology = Arc::new(SharedTopology::new(initial_nodes.clone(), &cluster_params));
+        let sync_topology = Arc::new(SharedTopology::new(initial_nodes.into(), &cluster_params));
         Ok(ClusterClient {
-            #[cfg(feature = "cluster-async")]
-            initial_nodes,
             cluster_params,
             sync_topology,
         })
@@ -811,8 +808,6 @@ impl ClusterClientBuilder {
 /// sockets to the cluster nodes.
 #[derive(Clone)]
 pub struct ClusterClient {
-    #[cfg(feature = "cluster-async")]
-    initial_nodes: Arc<[ConnectionInfo]>,
     cluster_params: ClusterParams,
     sync_topology: Arc<SharedTopology>,
 }
@@ -871,8 +866,11 @@ impl ClusterClient {
     /// An error is returned if there is a failure while creating connections or slots.
     #[cfg(feature = "cluster-async")]
     pub async fn get_async_connection(&self) -> RedisResult<cluster_async::ClusterConnection> {
-        cluster_async::ClusterConnection::new(&self.initial_nodes, self.cluster_params.clone())
-            .await
+        cluster_async::ClusterConnection::new(
+            self.sync_topology.initial_nodes(),
+            self.cluster_params.clone(),
+        )
+        .await
     }
 
     /// Creates new connections to Redis Cluster nodes with a custom config and returns a
@@ -887,7 +885,7 @@ impl ClusterClient {
         config: cluster::ClusterConfig,
     ) -> RedisResult<cluster_async::ClusterConnection> {
         cluster_async::ClusterConnection::new(
-            &self.initial_nodes,
+            self.sync_topology.initial_nodes(),
             self.cluster_params.clone().with_config(config),
         )
         .await
@@ -902,7 +900,7 @@ impl ClusterClient {
         config: cluster::ClusterConfig,
     ) -> cluster_async::ClusterConnection {
         cluster_async::ClusterConnection::new_pending(
-            &self.initial_nodes,
+            self.sync_topology.initial_nodes(),
             self.cluster_params.clone().with_config(config),
         )
     }
@@ -943,8 +941,11 @@ impl ClusterClient {
             + Unpin
             + 'static,
     {
-        cluster_async::ClusterConnection::new(&self.initial_nodes, self.cluster_params.clone())
-            .await
+        cluster_async::ClusterConnection::new(
+            self.sync_topology.initial_nodes(),
+            self.cluster_params.clone(),
+        )
+        .await
     }
 }
 

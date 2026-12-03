@@ -128,6 +128,18 @@ pub fn set_connect_timeouts(name: &str, ports: impl IntoIterator<Item = u16>) {
         .insert(name.to_string(), ports.into_iter().collect());
 }
 
+static CLOSED_CONNECTIONS: LazyLock<RwLock<HashMap<String, HashSet<u16>>>> =
+    LazyLock::new(Default::default);
+
+/// Mark the sync mock connections to these ports as closed.
+#[allow(dead_code)]
+pub fn set_closed_connections(name: &str, ports: impl IntoIterator<Item = u16>) {
+    CLOSED_CONNECTIONS
+        .write()
+        .unwrap()
+        .insert(name.to_string(), ports.into_iter().collect());
+}
+
 #[derive(Clone)]
 pub struct MockConnection {
     pub handler: Handler,
@@ -493,11 +505,15 @@ impl redis::ConnectionLike for MockConnection {
     }
 
     fn check_connection(&mut self) -> bool {
-        true
+        self.is_open()
     }
 
     fn is_open(&self) -> bool {
-        true
+        !CLOSED_CONNECTIONS
+            .read()
+            .unwrap()
+            .get(&self.name)
+            .is_some_and(|ports| ports.contains(&self.port))
     }
 }
 
@@ -531,6 +547,7 @@ impl Drop for RemoveHandler {
         for id in &self.0 {
             HANDLERS.write().unwrap().remove(id);
             CONNECT_TIMEOUTS.write().unwrap().remove(id);
+            CLOSED_CONNECTIONS.write().unwrap().remove(id);
         }
     }
 }

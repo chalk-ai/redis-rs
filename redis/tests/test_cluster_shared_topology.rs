@@ -9,15 +9,20 @@ use std::{
         mpsc::{self, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use redis::{
-    RedisResult, Value,
+    ErrorKind, RedisResult, ServerErrorKind, Value,
     cluster::{ClusterClient, ClusterConnection, cluster_pipe},
+    cluster_read_routing::RandomReplicaStrategy,
     cmd, parse_redis_value,
 };
-use support::{MockConnection, contains_slice, register_mock_cluster, respond_startup};
+use support::{
+    MockConnection, MockSlotRange, contains_slice, register_mock_cluster, respond_startup,
+    respond_startup_two_nodes, respond_startup_with_replica_using_config, set_closed_connections,
+    set_connect_errors, take_connect_attempts,
+};
 
 const INITIAL_OWNER: u16 = 6379;
 const NEW_OWNER: u16 = 6380;
@@ -39,6 +44,18 @@ fn is_slots(command: &[u8]) -> bool {
 
 fn redirect(kind: &str, name: &str) -> RedisResult<Value> {
     parse_redis_value(format!("-{kind} 6918 {name}:{NEW_OWNER}\r\n").as_bytes())
+}
+
+fn slots_for_owner(name: &str, command: &[u8], owner: u16) -> Result<(), RedisResult<Value>> {
+    respond_startup_with_replica_using_config(
+        name,
+        command,
+        Some(vec![MockSlotRange {
+            primary_port: owner,
+            replica_ports: vec![],
+            slot_range: 0..16383,
+        }]),
+    )
 }
 
 fn get_port(connection: &mut ClusterConnection<MockConnection>, key: &str) -> u16 {
@@ -200,6 +217,319 @@ fn in_flight_refresh_preserves_a_newer_moved() {
 
     assert_eq!(discoveries.load(Ordering::SeqCst), 2);
     assert_eq!(initial_owner_requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn sibling_waits_for_in_flight_failover_discovery() {
+    let name = "shared_topology_failover_wait";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let (started, started_rx) = mpsc::channel();
+    let (sibling_failed, sibling_failed_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        move |command, port| {
+            if is_slots(command) {
+                return match discoveries.fetch_add(1, Ordering::SeqCst) {
+                    0 => slots_for_owner(name, command, INITIAL_OWNER),
+                    1 => {
+                        started.send(()).unwrap();
+                        release_rx.lock().unwrap().recv_timeout(HOLD).unwrap();
+                        slots_for_owner(name, command, NEW_OWNER)
+                    }
+                    _ => slots_for_owner(name, command, NEW_OWNER),
+                };
+            }
+            respond_startup(name, command)?;
+            if port == INITIAL_OWNER {
+                if contains_slice(command, b"sibling{test}") {
+                    sibling_failed.send(()).unwrap();
+                }
+                Err(parse_redis_value(b"-CLUSTERDOWN failover in progress\r\n"))
+            } else {
+                assert_eq!(port, NEW_OWNER);
+                Err(Ok(Value::Int(port.into())))
+            }
+        }
+    });
+    let factory = ClusterClient::builder([format!("redis://{name}")])
+        .periodic_topology_refresh(Duration::ZERO)
+        .retries(1)
+        .min_retry_wait(1)
+        .max_retry_wait(1)
+        .build()
+        .unwrap();
+    let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+    let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+    // The error refresh floor after bootstrap is at most 1.5 seconds.
+    thread::sleep(Duration::from_millis(1600));
+
+    thread::scope(|scope| {
+        let failover = scope.spawn(move || get_port(&mut first, MOVED_KEY));
+        started_rx.recv_timeout(WAIT).unwrap();
+        let (completed, completed_rx) = mpsc::channel();
+        scope.spawn(move || {
+            completed
+                .send(cmd("GET").arg("sibling{test}").query::<u16>(&mut second))
+                .unwrap();
+        });
+        sibling_failed_rx.recv_timeout(WAIT).unwrap();
+        let early = completed_rx.recv_timeout(Duration::from_millis(50));
+        release.send(()).unwrap();
+
+        assert!(matches!(early, Err(RecvTimeoutError::Timeout)), "{early:?}");
+        assert_eq!(completed_rx.recv_timeout(WAIT).unwrap(), Ok(NEW_OWNER));
+        assert_eq!(failover.join().unwrap(), NEW_OWNER);
+    });
+    assert_eq!(discoveries.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn required_recovery_finishes_while_periodic_discovery_is_blocked() {
+    let name = "shared_topology_required_over_periodic";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let (started, started_rx) = mpsc::channel();
+    let (released, released_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        move |command, port| {
+            if is_slots(command) {
+                return match discoveries.fetch_add(1, Ordering::SeqCst) {
+                    0 => slots_for_owner(name, command, INITIAL_OWNER),
+                    1 => {
+                        started.send(()).unwrap();
+                        release_rx.lock().unwrap().recv_timeout(HOLD).unwrap();
+                        released.send(()).unwrap();
+                        slots_for_owner(name, command, INITIAL_OWNER)
+                    }
+                    2 => slots_for_owner(name, command, NEW_OWNER),
+                    // A later periodic poll cannot repair a stale overwrite.
+                    _ => Err(Ok(Value::Array(vec![]))),
+                };
+            }
+            respond_startup(name, command)?;
+            if port == INITIAL_OWNER && contains_slice(command, b"force-refresh") {
+                // Missing redirect address requires discovering a usable route.
+                Err(parse_redis_value(b"-MOVED 123\r\n"))
+            } else {
+                Err(Ok(Value::Int(port.into())))
+            }
+        }
+    });
+    let factory = ClusterClient::builder([format!("redis://{name}")])
+        .periodic_topology_refresh(Duration::from_millis(100))
+        .retries(1)
+        .build()
+        .unwrap();
+    let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+    let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+
+    let deadline = Instant::now() + WAIT;
+    while started_rx.try_recv().is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "periodic discovery did not start"
+        );
+        assert_eq!(get_port(&mut first, MOVED_KEY), INITIAL_OWNER);
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    thread::scope(|scope| {
+        let (recovered, recovered_rx) = mpsc::channel();
+        scope.spawn(move || {
+            recovered
+                .send(cmd("GET").arg("force-refresh").query::<u16>(&mut second))
+                .unwrap();
+        });
+        let recovered_while_pending = recovered_rx.recv_timeout(WAIT);
+        let discoveries_while_pending = discoveries.load(Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert_eq!(recovered_while_pending.unwrap(), Ok(NEW_OWNER));
+        assert_eq!(discoveries_while_pending, 3);
+    });
+
+    released_rx.recv_timeout(WAIT).unwrap();
+    set_connect_errors(name, [INITIAL_OWNER]);
+    let deadline = Instant::now() + WAIT;
+    while discoveries.load(Ordering::SeqCst) == 3 {
+        assert!(
+            Instant::now() < deadline,
+            "periodic discovery did not resume"
+        );
+        assert_eq!(get_port(&mut first, MOVED_KEY), NEW_OWNER);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(get_port(&mut first, MOVED_KEY), NEW_OWNER);
+}
+
+#[test]
+fn exhausted_pipeline_defers_validating_moved_until_its_next_request() {
+    for (name, reachable) in [
+        ("shared_topology_deferred_reachable_moved", true),
+        ("shared_topology_deferred_unreachable_moved", false),
+    ] {
+        let _handler = register_mock_cluster(name, move |command, port| {
+            respond_startup(name, command)?;
+            if port == INITIAL_OWNER && contains_slice(command, b"redirect{test}") {
+                Err(redirect("MOVED", name))
+            } else {
+                Err(Ok(Value::Int(port.into())))
+            }
+        });
+        if !reachable {
+            set_connect_errors(name, [NEW_OWNER]);
+        }
+        let factory = ClusterClient::builder([format!("redis://{name}")])
+            .periodic_topology_refresh(Duration::ZERO)
+            .min_slot_refresh_interval(Duration::from_secs(3600))
+            .retries(0)
+            .build()
+            .unwrap();
+        let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+        let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+        take_connect_attempts(name);
+
+        let error = cluster_pipe()
+            .get("redirect{test}")
+            .query::<Vec<u16>>(&mut first)
+            .unwrap_err();
+        assert_eq!(error.kind(), ServerErrorKind::Moved.into());
+        assert!(take_connect_attempts(name).is_empty());
+        assert_eq!(get_port(&mut first, "{unrelated}"), INITIAL_OWNER);
+        assert!(take_connect_attempts(name).is_empty());
+        assert_eq!(get_port(&mut second, MOVED_KEY), INITIAL_OWNER);
+        assert!(take_connect_attempts(name).is_empty());
+
+        let owner = if reachable { NEW_OWNER } else { INITIAL_OWNER };
+        assert_eq!(get_port(&mut first, MOVED_KEY), owner);
+        assert_eq!(take_connect_attempts(name), [NEW_OWNER]);
+        assert_eq!(get_port(&mut second, MOVED_KEY), owner);
+    }
+}
+
+#[test]
+fn moved_to_closed_mapped_target_does_not_reconnect_when_disabled() {
+    let name = "shared_topology_closed_redirect";
+    let _handler = register_mock_cluster(name, move |command, port| {
+        respond_startup_two_nodes(name, command)?;
+        assert_eq!(port, INITIAL_OWNER, "the closed socket was used");
+        Err(redirect("MOVED", name))
+    });
+    let factory = client(name, Duration::from_secs(3600));
+    let mut connection = factory.get_generic_connection::<MockConnection>().unwrap();
+    let connected = connection.connected_node_addresses();
+    assert!(connected.iter().any(|node| node.port() == NEW_OWNER));
+    take_connect_attempts(name);
+
+    connection.set_auto_reconnect(false);
+    set_closed_connections(name, [NEW_OWNER]);
+    let error = cmd("GET")
+        .arg(MOVED_KEY)
+        .query::<u16>(&mut connection)
+        .unwrap_err();
+    assert!(error.is_connection_dropped());
+    assert!(take_connect_attempts(name).is_empty());
+    assert_eq!(connection.connected_node_addresses(), connected);
+}
+
+#[test]
+fn pipeline_returns_non_retryable_redirect_setup_error_after_one_dial() {
+    let name = "shared_topology_terminal_redirect";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        move |command, port| {
+            if port == NEW_OWNER && contains_slice(command, b"READONLY") {
+                return Err(parse_redis_value(b"-NOPERM READONLY is not permitted\r\n"));
+            }
+            if is_slots(command) {
+                discoveries.fetch_add(1, Ordering::SeqCst);
+            }
+            respond_startup(name, command)?;
+            assert_eq!(port, INITIAL_OWNER);
+            Err(redirect("MOVED", name))
+        }
+    });
+    let factory = ClusterClient::builder([format!("redis://{name}")])
+        .read_routing_strategy(RandomReplicaStrategy)
+        .periodic_topology_refresh(Duration::ZERO)
+        .min_slot_refresh_interval(Duration::from_secs(3600))
+        .retries(3)
+        .build()
+        .unwrap();
+    let mut connection = factory.get_generic_connection::<MockConnection>().unwrap();
+    take_connect_attempts(name);
+
+    let error = cluster_pipe()
+        .get(MOVED_KEY)
+        .query::<Vec<u16>>(&mut connection)
+        .unwrap_err();
+    assert_eq!(error.kind(), ServerErrorKind::NoPerm.into());
+    assert_eq!(take_connect_attempts(name), [NEW_OWNER]);
+    assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cold_discovery_with_no_usable_nodes_does_not_repeat_discovery() {
+    let name = "shared_topology_cold_unreachable";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        move |command, _| {
+            if is_slots(command) {
+                discoveries.fetch_add(1, Ordering::SeqCst);
+            }
+            slots_for_owner(name, command, NEW_OWNER)
+        }
+    });
+    set_connect_errors(name, [NEW_OWNER]);
+    let factory = client(name, Duration::from_secs(3600));
+    let connection = factory.get_generic_connection::<MockConnection>();
+    assert!(matches!(
+        connection,
+        Err(err) if err.kind() == ErrorKind::ClusterConnectionNotFound
+    ));
+    assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn warm_factory_refreshes_from_seeds_when_cached_nodes_are_unreachable() {
+    let name = "shared_topology_warm_unreachable";
+    let discoveries = Arc::new(AtomicUsize::new(0));
+    let failover = Arc::new(AtomicBool::new(false));
+    let surviving_owner = 6381;
+    let _handler = register_mock_cluster(name, {
+        let discoveries = discoveries.clone();
+        let failover = failover.clone();
+        move |command, port| {
+            if is_slots(command) {
+                assert_eq!(port, INITIAL_OWNER);
+                discoveries.fetch_add(1, Ordering::SeqCst);
+                let owner = if failover.load(Ordering::SeqCst) {
+                    surviving_owner
+                } else {
+                    NEW_OWNER
+                };
+                return slots_for_owner(name, command, owner);
+            }
+            respond_startup(name, command)?;
+            Err(Ok(Value::Int(port.into())))
+        }
+    });
+    let factory = client(name, Duration::from_secs(3600));
+    let mut first = factory.get_generic_connection::<MockConnection>().unwrap();
+    assert_eq!(get_port(&mut first, MOVED_KEY), NEW_OWNER);
+    assert_eq!(discoveries.load(Ordering::SeqCst), 1);
+
+    set_connect_errors(name, [NEW_OWNER]);
+    failover.store(true, Ordering::SeqCst);
+    let mut second = factory.get_generic_connection::<MockConnection>().unwrap();
+    assert_eq!(get_port(&mut second, MOVED_KEY), surviving_owner);
+    assert_eq!(get_port(&mut first, MOVED_KEY), surviving_owner);
+    assert_eq!(discoveries.load(Ordering::SeqCst), 2);
 }
 
 #[test]

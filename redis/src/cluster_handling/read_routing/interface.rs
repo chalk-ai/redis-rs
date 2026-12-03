@@ -180,7 +180,7 @@ impl Shard {
 /// Provides iteration over all shards and O(log n) slot-to-shard lookup.
 #[derive(Debug, Clone)]
 pub struct ClusterTopology {
-    slots: SlotRangeMap<Arc<Shard>>,
+    slots: Arc<SlotRangeMap<Arc<Shard>>>,
     node_availability_zones: Arc<HashMap<NodeAddress, ArcStr>>,
 }
 
@@ -202,7 +202,7 @@ impl ClusterTopology {
             }
         }
         Self {
-            slots,
+            slots: Arc::new(slots),
             node_availability_zones: Arc::new(node_availability_zones),
         }
     }

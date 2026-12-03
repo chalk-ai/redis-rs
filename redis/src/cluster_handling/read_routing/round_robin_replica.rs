@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -7,8 +8,10 @@ use crate::cluster_handling::slot_range_map::SlotRangeMap;
 
 /// Per-shard counters indexed by slot range for O(log n) lookup.
 /// All ranges belonging to the same shard share one `Arc<AtomicUsize>`.
+#[derive(Default)]
 struct SlotCounters {
     slots: SlotRangeMap<Arc<AtomicUsize>>,
+    by_primary: HashMap<NodeAddress, Arc<AtomicUsize>>,
 }
 
 /// Routes reads to replica nodes in round-robin order.
@@ -31,9 +34,7 @@ impl RoundRobinReplicaStrategy {
 impl Default for RoundRobinReplicaStrategy {
     fn default() -> Self {
         Self {
-            state: Arc::new(RwLock::new(SlotCounters {
-                slots: SlotRangeMap::new(),
-            })),
+            state: Arc::default(),
         }
     }
 }
@@ -44,15 +45,17 @@ impl ReadRoutingStrategy for RoundRobinReplicaStrategy {
     }
 
     fn on_topology_changed(&self, topology: ClusterTopology) {
+        let previous = self.state.read().expect("Lock poisoned").by_primary.clone();
+        let mut by_primary = HashMap::new();
         let mut slots = SlotRangeMap::new();
         for shard in topology.shards() {
-            let counter = Arc::new(AtomicUsize::new(0));
+            let counter = previous.get(shard.primary()).cloned().unwrap_or_default();
             for &(start, end) in shard.slot_ranges() {
                 slots.insert(start, end, Arc::clone(&counter));
             }
+            by_primary.insert(shard.primary().clone(), counter);
         }
-        let mut state = self.state.write().expect("Lock poisoned");
-        state.slots = slots;
+        *self.state.write().expect("Lock poisoned") = SlotCounters { slots, by_primary };
     }
 
     fn route_read<'a>(&self, candidates: &ReadCandidates<'a>) -> &'a NodeAddress {

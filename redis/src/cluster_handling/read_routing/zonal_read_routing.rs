@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -15,11 +15,13 @@ use crate::cluster_handling::slot_range_map::SlotRangeMap;
 struct ShardRoutingState {
     local_replica_indices: Vec<usize>,
     remote_replica_indices: Vec<usize>,
-    counter: AtomicUsize,
+    counter: Arc<AtomicUsize>,
 }
 
+#[derive(Default)]
 struct SlotStates {
     slots: SlotRangeMap<Arc<ShardRoutingState>>,
+    counters: HashMap<NodeAddress, Arc<AtomicUsize>>,
 }
 
 /// Routes reads to replicas in the caller's availability zone first.
@@ -59,9 +61,7 @@ impl ZonalReadRoutingStrategy {
         Self {
             availability_zone: availability_zone.into(),
             shared_state: Arc::new(NodeAvailabilityZoneDiscoveryState::default()),
-            state: Arc::new(RwLock::new(SlotStates {
-                slots: SlotRangeMap::new(),
-            })),
+            state: Arc::default(),
             circuit_breaker: Some(ReadCircuitBreaker::default()),
         }
     }
@@ -126,9 +126,7 @@ impl Clone for ZonalReadRoutingStrategy {
         Self {
             availability_zone: self.availability_zone.clone(),
             shared_state: Arc::clone(&self.shared_state),
-            state: Arc::new(RwLock::new(SlotStates {
-                slots: SlotRangeMap::new(),
-            })),
+            state: Arc::default(),
             circuit_breaker: self.circuit_breaker.clone(),
         }
     }
@@ -152,22 +150,27 @@ impl ReadRoutingStrategy for ZonalReadRoutingStrategy {
     }
 
     fn on_topology_changed(&self, topology: ClusterTopology) {
+        let previous = self.state.read().expect("Lock poisoned").counters.clone();
+        let mut counters = HashMap::new();
         let mut slots = SlotRangeMap::new();
         for shard in topology.shards() {
+            // Slot ownership changes can rebuild the ranges for a shard while
+            // reads to its replicas should continue their rotation.
+            let counter = previous.get(shard.primary()).cloned().unwrap_or_default();
+            counters.insert(shard.primary().clone(), Arc::clone(&counter));
             let (local_replica_indices, remote_replica_indices) = (0..shard.replicas().len())
                 .partition(|&idx| self.is_local(&topology, &shard.replicas()[idx]));
             let state = Arc::new(ShardRoutingState {
                 local_replica_indices,
                 remote_replica_indices,
-                counter: AtomicUsize::new(0),
+                counter,
             });
             for &(start, end) in shard.slot_ranges() {
                 slots.insert(start, end, Arc::clone(&state));
             }
         }
 
-        let mut state = self.state.write().expect("Lock poisoned");
-        state.slots = slots;
+        *self.state.write().expect("Lock poisoned") = SlotStates { slots, counters };
     }
 
     fn eager_connection_nodes(&self, topology: &ClusterTopology) -> Option<HashSet<NodeAddress>> {
@@ -259,7 +262,6 @@ impl ReadRoutingStrategy for ZonalReadRoutingStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use crate::cluster_handling::read_routing::{
         NodeAvailabilityZoneCoverage, NodeAvailabilityZoneDiscoveryMethod, Replicas, Shard,
@@ -332,6 +334,22 @@ mod tests {
         assert_eq!(strategy.route_read(&candidates), &replicas[0]);
         assert_eq!(strategy.route_read(&candidates), &replicas[2]);
         assert_eq!(strategy.route_read(&candidates), &replicas[0]);
+    }
+
+    #[test]
+    fn topology_changes_preserve_replica_rotation_for_existing_primaries() {
+        let strategy = ZonalReadRoutingStrategy::new("us-east-1b");
+        strategy.on_topology_changed(topology());
+        let replicas = [
+            node("replica1a", 6379),
+            node("replica1b", 6379),
+            node("replica1c", 6379),
+        ];
+        let candidates = ReadCandidates::replicas_only(1, Replicas::new(&replicas).unwrap());
+        assert_eq!(strategy.route_read(&candidates), &replicas[0]);
+
+        strategy.on_topology_changed(topology());
+        assert_eq!(strategy.route_read(&candidates), &replicas[2]);
     }
 
     #[test]
