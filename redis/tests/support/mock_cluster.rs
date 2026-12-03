@@ -128,6 +128,18 @@ pub fn set_connect_timeouts(name: &str, ports: impl IntoIterator<Item = u16>) {
         .insert(name.to_string(), ports.into_iter().collect());
 }
 
+static CLOSED_CONNECTIONS: LazyLock<RwLock<HashMap<String, HashSet<u16>>>> =
+    LazyLock::new(Default::default);
+
+/// Mark the sync mock connections to these ports as closed.
+#[allow(dead_code)]
+pub fn set_closed_connections(name: &str, ports: impl IntoIterator<Item = u16>) {
+    CLOSED_CONNECTIONS
+        .write()
+        .unwrap()
+        .insert(name.to_string(), ports.into_iter().collect());
+}
+
 #[derive(Clone)]
 pub struct MockConnection {
     pub handler: Handler,
@@ -493,11 +505,15 @@ impl redis::ConnectionLike for MockConnection {
     }
 
     fn check_connection(&mut self) -> bool {
-        true
+        self.is_open()
     }
 
     fn is_open(&self) -> bool {
-        true
+        !CLOSED_CONNECTIONS
+            .read()
+            .unwrap()
+            .get(&self.name)
+            .is_some_and(|ports| ports.contains(&self.port))
     }
 }
 
@@ -514,11 +530,24 @@ pub struct MockEnv {
 
 pub struct RemoveHandler(Vec<String>);
 
+pub fn register_mock_cluster(
+    id: &str,
+    handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
+) -> RemoveHandler {
+    let id = id.to_owned();
+    HANDLERS
+        .write()
+        .unwrap()
+        .insert(id.clone(), Arc::new(handler));
+    RemoveHandler(vec![id])
+}
+
 impl Drop for RemoveHandler {
     fn drop(&mut self) {
         for id in &self.0 {
             HANDLERS.write().unwrap().remove(id);
             CONNECT_TIMEOUTS.write().unwrap().remove(id);
+            CLOSED_CONNECTIONS.write().unwrap().remove(id);
         }
     }
 }
@@ -561,12 +590,7 @@ impl MockEnv {
             .build()
             .unwrap();
 
-        let id = id.to_string();
-        HANDLERS
-            .write()
-            .unwrap()
-            .insert(id.clone(), Arc::new(move |cmd, port| handler(cmd, port)));
-
+        let handler = register_mock_cluster(id, handler);
         let client = client_builder.build().unwrap();
         let connection = client
             .get_generic_connection_with_config(connection_config)
@@ -582,7 +606,7 @@ impl MockEnv {
             connection,
             #[cfg(feature = "cluster-async")]
             async_connection,
-            handler: RemoveHandler(vec![id]),
+            handler,
         }
     }
 }

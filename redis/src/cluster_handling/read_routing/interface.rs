@@ -180,7 +180,7 @@ impl Shard {
 /// Provides iteration over all shards and O(log n) slot-to-shard lookup.
 #[derive(Debug, Clone)]
 pub struct ClusterTopology {
-    slots: SlotRangeMap<Arc<Shard>>,
+    slots: Arc<SlotRangeMap<Arc<Shard>>>,
     node_availability_zones: Arc<HashMap<NodeAddress, ArcStr>>,
 }
 
@@ -202,7 +202,7 @@ impl ClusterTopology {
             }
         }
         Self {
-            slots,
+            slots: Arc::new(slots),
             node_availability_zones: Arc::new(node_availability_zones),
         }
     }
@@ -397,21 +397,16 @@ impl<'a> ReadCandidates<'a> {
 /// }
 /// ```
 pub trait ReadRoutingStrategy: Send + Sync {
-    /// Creates an independent strategy for preparing a background topology refresh.
+    /// Can create an independent strategy for background topology preparation.
     ///
     /// Preserve per-connection configuration and affinity, such as a random seed.
-    /// The clone receives [`on_topology_changed`](Self::on_topology_changed)
-    /// before its eager connection set is queried. Those calls must not change
-    /// the live strategy's routing state or publish the uninstalled topology to
-    /// shared consumers. Health and availability-zone caches may remain shared.
-    /// The clone does not need to copy routing state that the callback rebuilds.
-    /// This method runs on the foreground thread before spawning the refresh,
-    /// so implementations should return quickly.
+    /// Calls to [`on_topology_changed`](Self::on_topology_changed) on the clone
+    /// should be independent of the live strategy's routing state. Health and
+    /// availability-zone caches may remain shared.
     ///
-    /// The default keeps existing custom strategies compatible: background
-    /// refreshes prepare connections to all topology nodes, then the live
-    /// strategy receives its usual callbacks when the result is installed and
-    /// connections outside its eager set are dropped.
+    /// Sync connections use the live strategy to choose eager nodes when they
+    /// adopt a shared topology snapshot. Their background workers only open
+    /// the selected sockets.
     fn clone_for_refresh(&self) -> Option<Box<dyn ReadRoutingStrategy>> {
         None
     }

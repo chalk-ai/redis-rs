@@ -62,16 +62,20 @@
 //! });
 //! let _: redis::Value = connection.route_command(&redis::cmd("PING"), routing_info).unwrap();
 //! ```
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arcstr::ArcStr;
 
 mod pipeline;
+mod shared_topology;
+
+pub(crate) use shared_topology::SharedTopology;
+use shared_topology::{Refresh, RefreshReason, TopologySnapshot};
 
 pub use super::NodeAddress;
 pub use super::client::{ClusterClient, ClusterClientBuilder};
@@ -83,8 +87,7 @@ use super::{
     client::ClusterParams,
     read_routing::{
         NodeAvailabilityZoneCoverage, NodeAvailabilityZoneDiscoveryCache,
-        NodeAvailabilityZoneDiscoveryMethod, NodeAvailabilityZoneDiscoveryState, ReadOutcome,
-        ReadRoutingStrategy,
+        NodeAvailabilityZoneDiscoveryMethod, ReadOutcome, ReadRoutingStrategy,
     },
     routing::{Redirect, Route, RoutingInfo},
     slot_map::{SLOT_SIZE, SlotMap, SlotRange},
@@ -97,12 +100,12 @@ use crate::cluster_routing::{
 };
 use crate::cmd::{Cmd, cmd};
 use crate::commands::is_readonly_cmd;
-use crate::connection::{Connection, ConnectionInfo, ConnectionLike, connect};
-use crate::errors::{ErrorKind, RedisError, RetryMethod};
+use crate::connection::{Connection, ConnectionLike, connect};
+use crate::errors::{ErrorKind, RedisError, RetryMethod, closed_connection_error};
 use crate::parser::parse_redis_value;
 use crate::types::{HashMap, RedisResult, Value};
 use pipeline::UNROUTABLE_ERROR;
-use rand::{Rng, rng, seq::IteratorRandom, seq::SliceRandom};
+use rand::{rng, seq::IteratorRandom, seq::SliceRandom};
 
 pub use pipeline::{ClusterPipeline, cluster_pipe};
 
@@ -344,9 +347,9 @@ impl ClusterConfig {
 /// It stores the underlying connections maintained for each node in the cluster,
 /// as well as common parameters for connecting to nodes and executing commands.
 pub struct ClusterConnection<C = Connection> {
-    initial_nodes: Vec<ConnectionInfo>,
+    topology: Arc<SharedTopology>,
+    cached_topology: RefCell<Arc<TopologySnapshot>>,
     connections: RefCell<HashMap<NodeAddress, C>>,
-    slots: RefCell<SlotMap>,
     auto_reconnect: RefCell<bool>,
     read_timeout: RefCell<Option<Duration>>,
     write_timeout: RefCell<Option<Duration>>,
@@ -356,46 +359,25 @@ pub struct ClusterConnection<C = Connection> {
     /// nodes. Implies `read_fallback_enabled`, so a node that fails a read is
     /// also skipped for the rest of that request.
     tracks_node_health: bool,
-    az_discovery: Arc<NodeAvailabilityZoneDiscoveryState>,
-    /// Earliest instant at which a rate-limited caller may refetch the whole slot
-    /// map. `None` means one is allowed now. See
-    /// [`Self::refresh_slots_rate_limited`].
-    next_slot_refresh: RefCell<Option<Instant>>,
-    /// Earliest instant at which a failure may trigger another full refresh.
-    /// See [`Self::refresh_slots_after_error`].
-    next_error_refresh: RefCell<Option<Instant>>,
-    /// When the next periodic refresh is due, or `None` when they are disabled.
-    /// See [`Self::refresh_slots_if_due`].
-    next_periodic_refresh: RefCell<Option<Instant>>,
-    /// A periodic refresh running on a background thread, if one is in flight.
-    pending_topology: RefCell<Option<PendingTopology<C>>>,
-    /// Bumped whenever this connection's slot map changes, so a background
-    /// refresh that started before the change is not adopted over it.
-    slot_map_generation: Cell<u64>,
+    /// The last snapshot and full discovery delivered to this connection's strategy.
+    adopted_topology: Cell<(u64, u64)>,
+    /// The last full discovery for which this connection prepared eager sockets.
+    warmed_topology: Cell<u64>,
+    pending_connections: RefCell<Option<PendingConnections<C>>>,
+    deferred_pipeline_moves: Cell<Option<DeferredPipelineMoves>>,
     cluster_params: ClusterParams,
 }
 
-/// A periodic refresh in flight on a background thread.
-struct PendingTopology<C> {
-    /// `slot_map_generation` when the refresh started.
-    generation: u64,
-    result: mpsc::Receiver<RedisResult<PreparedTopology<C>>>,
+struct PendingConnections<C> {
+    refresh_generation: u64,
+    timeouts: (Option<Duration>, Option<Duration>),
+    result: mpsc::Receiver<HashMap<NodeAddress, C>>,
 }
 
-/// A topology fetched off the request path, ready to install without I/O.
-struct PreparedTopology<C> {
-    /// The new slot map, with node availability zones already attached.
-    slots: SlotMap,
-    /// Connections opened to eager nodes the cluster connection did not have.
-    connections: Vec<(NodeAddress, C)>,
+struct DeferredPipelineMoves {
+    snapshot: Arc<TopologySnapshot>,
+    hints: HashMap<u16, NodeAddress>,
 }
-
-/// Minimum spacing between refreshes triggered by a node that cannot be
-/// reached or that answers `CLUSTERDOWN`. Long enough that every pooled
-/// connection retrying through an outage cannot turn into a `CLUSTER SLOTS`
-/// storm, short enough that a failover is picked up within a couple of
-/// seconds of the promotion rather than at the next 30 s MOVED-refresh window.
-const ERROR_REFRESH_FLOOR: Duration = Duration::from_secs(1);
 
 impl<C> ClusterConnection<C> {
     /// Returns the node addresses that currently have open connections.
@@ -440,7 +422,7 @@ where
 {
     pub(crate) fn new(
         cluster_params: ClusterParams,
-        initial_nodes: Vec<ConnectionInfo>,
+        topology: Arc<SharedTopology>,
     ) -> RedisResult<Self> {
         let routing_strategy = cluster_params
             .read_routing_factory
@@ -455,24 +437,35 @@ where
                 .is_some_and(ReadRoutingStrategy::supports_read_fallback);
 
         let connection = Self {
+            cached_topology: RefCell::new(topology.snapshot()),
+            topology,
             connections: RefCell::new(HashMap::new()),
-            slots: RefCell::new(SlotMap::new()),
             auto_reconnect: RefCell::new(true),
             read_timeout: RefCell::new(cluster_params.response_timeout),
             write_timeout: RefCell::new(None),
             routing_strategy,
             read_fallback_enabled,
             tracks_node_health,
-            az_discovery: Arc::new(NodeAvailabilityZoneDiscoveryState::default()),
-            next_slot_refresh: RefCell::new(None),
-            next_error_refresh: RefCell::new(None),
-            next_periodic_refresh: RefCell::new(None),
-            pending_topology: RefCell::new(None),
-            slot_map_generation: Cell::new(0),
-            initial_nodes: initial_nodes.to_vec(),
+            adopted_topology: Cell::new((0, 0)),
+            warmed_topology: Cell::new(0),
+            pending_connections: RefCell::new(None),
+            deferred_pipeline_moves: Cell::new(None),
             cluster_params,
         };
-        connection.create_initial_connections()?;
+        let discovered = connection.refresh_topology(RefreshReason::Bootstrap(0))?;
+        if !discovered && connection.connections.borrow().is_empty() {
+            // A warm factory can outlive all the nodes in its cached snapshot.
+            // Retry bootstrap against the seeds if no peer has discovered a
+            // newer topology since we tried to warm this one.
+            connection
+                .refresh_topology(RefreshReason::Bootstrap(connection.warmed_topology.get()))?;
+        }
+        if connection.connections.borrow().is_empty() {
+            return Err(RedisError::from((
+                ErrorKind::ClusterConnectionNotFound,
+                "No usable connections to Redis Cluster nodes",
+            )));
+        }
 
         Ok(connection)
     }
@@ -548,10 +541,10 @@ where
     /// sockets the connection is open until writing a command failed with a
     /// `BrokenPipe` error.
     fn create_initial_connections(&self) -> RedisResult<()> {
-        let mut connections = HashMap::with_capacity(self.initial_nodes.len());
+        let mut connections = HashMap::with_capacity(self.topology.initial_nodes().len());
         let mut failed_connections = Vec::new();
 
-        for info in self.initial_nodes.iter() {
+        for info in self.topology.initial_nodes() {
             let addr = NodeAddress::try_from(&info.addr)?;
 
             match self.connect(&addr) {
@@ -601,336 +594,245 @@ where
         }
 
         *self.connections.borrow_mut() = connections;
-        self.refresh_slots()?;
         Ok(())
     }
 
-    /// Refreshes the whole slot map, unless one was refreshed recently.
-    ///
-    /// Only for callers that have another way to reach the right node — a MOVED
-    /// whose hint has already been recorded by [`SlotMap::update_slot`] or
-    /// [`SlotMap::update_slots`], or a
-    /// retry that will follow its own redirect. For those, refetching all 16384
-    /// mappings is not what makes the request correct; it only refreshes replica
-    /// sets, picks up nodes joining or leaving, and compacts a map that
-    /// incremental updates have split. Skipping it costs at worst one extra
-    /// redirect on some *other* slot that also moved, which is far cheaper than
-    /// the `CLUSTER SLOTS` it saves on a fragmented cluster.
-    ///
-    /// Callers with no other recovery path must use [`Self::refresh_slots`].
     fn refresh_slots_rate_limited(&self) -> RedisResult<()> {
-        if !self.cluster_params.min_slot_refresh_interval.is_zero() {
-            if let Some(next) = *self.next_slot_refresh.borrow() {
-                if Instant::now() < next {
-                    return Ok(());
-                }
-            }
-        }
-        self.refresh_slots()
+        self.refresh_topology(RefreshReason::Moved).map(|_| ())
     }
 
-    /// Arms the deadline checked by [`Self::refresh_slots_rate_limited`].
-    ///
-    /// Every full refresh arms it, whatever triggered it, because the thing being
-    /// rate-limited is refetching the whole map — a MOVED arriving just after a
-    /// reconnect-driven refresh has nothing new to learn. Arming it *before* the
-    /// refresh runs also means a slow or failing refresh cannot be re-entered in a
-    /// tight loop by the redirects that arrive while it is in flight.
-    fn arm_slot_refresh_deadline(&self) {
-        let interval = self.cluster_params.min_slot_refresh_interval;
-        if interval.is_zero() {
-            return;
-        }
-        // Jittered because pooled connections are typically constructed together:
-        // an exact interval keeps their deadlines in phase and turns a steady
-        // trickle of refreshes into a synchronised burst.
-        let jitter = rng().random_range(0.5..1.5);
-        *self.next_slot_refresh.borrow_mut() = Some(Instant::now() + interval.mul_f64(jitter));
-    }
-
-    /// Refreshes the whole slot map after a failure that may mean the topology
-    /// changed: a node that refuses connections, or one that answers
-    /// `CLUSTERDOWN`. Spaced by [`ERROR_REFRESH_FLOOR`] rather than the MOVED
-    /// interval, because unlike a MOVED nothing else tells the client where
-    /// the slot went.
-    ///
     /// Returns whether a refresh was attempted, including a failed attempt.
     fn refresh_slots_after_error(&self) -> bool {
-        if let Some(next) = *self.next_error_refresh.borrow() {
-            if Instant::now() < next {
-                return false;
+        !matches!(self.refresh_topology(RefreshReason::Error), Ok(false))
+    }
+
+    fn refresh_slots(&self) -> RedisResult<()> {
+        self.refresh_topology(RefreshReason::Required).map(|_| ())
+    }
+
+    fn refresh_topology(&self, reason: RefreshReason) -> RedisResult<bool> {
+        let bootstrap = matches!(reason, RefreshReason::Bootstrap(_));
+        let refreshed = match self.topology.begin_refresh(reason) {
+            Refresh::Skip => false,
+            Refresh::Wait(refresh) => {
+                refresh.wait()?;
+                if !bootstrap {
+                    // The next attempt adopts the published map and opens only
+                    // the sockets it needs before background warmup catches up.
+                    return Ok(true);
+                }
+                true
             }
+            Refresh::Start(refresh) => {
+                let result = (|| {
+                    if bootstrap {
+                        self.create_initial_connections()?;
+                    }
+                    let mut slots = self.create_new_slots()?;
+                    if let Some(strategy) = self
+                        .routing_strategy
+                        .as_deref()
+                        .filter(|strategy| strategy.requires_node_availability_zones())
+                    {
+                        slots.set_node_availability_zones(
+                            self.discover_node_availability_zones(strategy, &slots),
+                        );
+                    }
+                    Ok(slots)
+                })();
+                refresh.finish(result)?;
+                true
+            }
+        };
+
+        if refreshed || bootstrap {
+            let snapshot = self.topology.snapshot();
+            self.adopt_topology(&snapshot);
+            let mut nodes: Vec<_> = self.eager_nodes(&snapshot).into_iter().collect();
+            nodes.sort_unstable();
+            self.refresh_connections(nodes);
+            self.warmed_topology.set(snapshot.refresh_generation);
         }
-        // The command that failed has its own retry and error path; a refresh
-        // that fails here leaves the current map, and the next failure retries it.
-        let _ = self.refresh_slots();
-        true
+
+        Ok(refreshed)
     }
 
-    /// Refreshes the whole slot map if the periodic refresh is due.
-    ///
-    /// The refresh itself runs on a background thread with its own
-    /// connections: it may have to wait on a node that has stopped answering,
-    /// and the command that happens to find it due must not wait with it. That
-    /// command only starts it; a later command installs the result, which
-    /// involves no I/O.
     fn refresh_slots_if_due(&self) {
-        self.install_background_topology();
-        let due = (*self.next_periodic_refresh.borrow()).is_some_and(|next| Instant::now() >= next);
-        if !due || self.pending_topology.borrow().is_some() {
+        let Refresh::Start(refresh) = self.topology.begin_refresh(RefreshReason::Periodic) else {
             return;
-        }
-        self.arm_periodic_refresh(Instant::now());
-        self.spawn_background_topology();
-    }
-
-    fn spawn_background_topology(&self) {
-        let connected: HashSet<NodeAddress> = self.connections.borrow().keys().cloned().collect();
-        // Ask the nodes this connection already reaches, in random order so
-        // connections do not all start with the same node, then the seeds.
-        let mut candidates: Vec<NodeAddress> = connected.iter().cloned().collect();
+        };
+        let snapshot = self.topology.snapshot();
+        let mut candidates: Vec<_> = snapshot
+            .slots
+            .addresses_for_all_nodes()
+            .into_iter()
+            .cloned()
+            .collect();
         candidates.shuffle(&mut rng());
-        for info in &self.initial_nodes {
+        for info in self.topology.initial_nodes() {
             if let Ok(addr) = NodeAddress::try_from(&info.addr) {
                 if !candidates.contains(&addr) {
                     candidates.push(addr);
                 }
             }
         }
+
         let params = self.cluster_params.clone();
-        let timeouts = (*self.read_timeout.borrow(), *self.write_timeout.borrow());
-        let strategy = self.routing_strategy.as_deref();
-        let refresh_strategy = strategy.and_then(ReadRoutingStrategy::clone_for_refresh);
-        let zone_cache = refresh_strategy
+        let zone_cache = self
+            .routing_strategy
             .as_deref()
-            .or(strategy)
             .filter(|strategy| strategy.requires_node_availability_zones())
-            .map(|strategy| {
-                strategy
-                    .node_availability_zone_discovery_cache()
-                    .unwrap_or_else(|| self.az_discovery.clone())
-            });
-        let (tx, rx) = mpsc::channel();
-        let spawned = thread::Builder::new()
+            .map(|strategy| self.zone_discovery_cache(strategy));
+        let _ = thread::Builder::new()
             .name("redis-topology-refresh".to_owned())
             .spawn(move || {
-                // The receiver is gone if the connection was dropped meanwhile.
-                let _ = tx.send(prepare_topology::<C>(
+                let result = discover_topology::<C>(&params, candidates, zone_cache);
+                let _ = refresh.finish(result);
+            });
+    }
+
+    /// Borrow the cached snapshot for one routing attempt. Only a publication
+    /// takes the shared lock, and the hot path borrows the Arc without cloning it.
+    fn routing_snapshot(&self) -> Ref<'_, Arc<TopologySnapshot>> {
+        if self.cached_topology.borrow().generation != self.topology.generation() {
+            *self.cached_topology.borrow_mut() = self.topology.snapshot();
+        }
+        let snapshot = self.cached_topology.borrow();
+        let (_, previous_refresh) = self.adopted_topology.get();
+        if self.adopt_topology(&snapshot) {
+            let mut connections = self.connections.borrow_mut();
+            if previous_refresh != snapshot.refresh_generation {
+                let eager = self.eager_nodes(&snapshot);
+                connections.retain(|addr, _| eager.contains(addr));
+            }
+            self.notify_connections_changed(&connections);
+        }
+        self.install_background_connections(&snapshot);
+        if self.warmed_topology.get() != snapshot.refresh_generation
+            && self.pending_connections.borrow().is_none()
+        {
+            self.warm_connections_in_background(&snapshot);
+        }
+        snapshot
+    }
+
+    fn adopt_topology(&self, snapshot: &TopologySnapshot) -> bool {
+        let (generation, refresh_generation) = self.adopted_topology.get();
+        if generation == snapshot.generation {
+            return false;
+        }
+        if refresh_generation != snapshot.refresh_generation {
+            self.deferred_pipeline_moves.set(None);
+        }
+        if let Some(strategy) = &self.routing_strategy {
+            strategy.on_topology_changed(snapshot.topology().clone());
+        }
+        self.adopted_topology
+            .set((snapshot.generation, snapshot.refresh_generation));
+        true
+    }
+
+    fn eager_nodes(&self, snapshot: &TopologySnapshot) -> HashSet<NodeAddress> {
+        self.routing_strategy
+            .as_deref()
+            .and_then(|strategy| strategy.eager_connection_nodes(snapshot.topology()))
+            .unwrap_or_else(|| {
+                snapshot
+                    .slots
+                    .addresses_for_all_nodes()
+                    .into_iter()
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    fn warm_connections_in_background(&self, snapshot: &TopologySnapshot) {
+        let connections = self.connections.borrow();
+        let work: Vec<_> = self
+            .eager_nodes(snapshot)
+            .into_iter()
+            .filter(|addr| !connections.contains_key(addr))
+            .map(|addr| (addr, None))
+            .collect();
+        if work.is_empty() {
+            self.warmed_topology.set(snapshot.refresh_generation);
+            return;
+        }
+
+        let params = self.cluster_params.clone();
+        let timeouts = (*self.read_timeout.borrow(), *self.write_timeout.borrow());
+        let (tx, rx) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("redis-node-warmup".to_owned())
+            .spawn(move || {
+                let _ = tx.send(open_node_connections::<C>(
+                    work,
                     &params,
-                    candidates,
-                    &connected,
                     timeouts,
-                    refresh_strategy,
-                    zone_cache,
+                    MAX_BACKGROUND_CONCURRENT_CONNECTS,
                 ));
             });
         if spawned.is_ok() {
-            *self.pending_topology.borrow_mut() = Some(PendingTopology {
-                generation: self.slot_map_generation.get(),
+            self.warmed_topology.set(snapshot.refresh_generation);
+            *self.pending_connections.borrow_mut() = Some(PendingConnections {
+                refresh_generation: snapshot.refresh_generation,
+                timeouts,
                 result: rx,
             });
         }
     }
 
-    /// Installs a finished background refresh, if there is one. Discards it
-    /// when this connection's slot map changed after the refresh started: a
-    /// MOVED hint or an error-driven refresh since then is newer information.
-    fn install_background_topology(&self) {
+    fn install_background_connections(&self, snapshot: &TopologySnapshot) {
         let finished = {
-            let pending = self.pending_topology.borrow();
+            let pending = self.pending_connections.borrow();
             let Some(pending) = pending.as_ref() else {
                 return;
             };
             match pending.result.try_recv() {
-                Ok(result) => Some((pending.generation, result)),
+                Ok(connections) => {
+                    Some((pending.refresh_generation, pending.timeouts, connections))
+                }
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => None,
             }
         };
-        *self.pending_topology.borrow_mut() = None;
-        let Some((generation, Ok(prepared))) = finished else {
+        *self.pending_connections.borrow_mut() = None;
+        let Some((refresh_generation, (old_read, old_write), opened)) = finished else {
             return;
         };
-        if generation != self.slot_map_generation.get() {
+        if refresh_generation != snapshot.refresh_generation {
             return;
         }
 
-        let all_nodes =
-            || -> HashSet<NodeAddress> { prepared.slots.values().flatten().cloned().collect() };
-        let eager = match &self.routing_strategy {
-            Some(strategy) => {
-                let topology = prepared.slots.topology();
-                strategy.on_topology_changed(topology.clone());
-                strategy
-                    .eager_connection_nodes(&topology)
-                    .unwrap_or_else(all_nodes)
-            }
-            None => all_nodes(),
-        };
-        *self.slots.borrow_mut() = prepared.slots;
-        self.slot_map_changed();
-        // A full map was just learned; MOVED hints need not refetch one.
-        self.arm_slot_refresh_deadline();
-
+        let read = *self.read_timeout.borrow();
+        let write = *self.write_timeout.borrow();
         let mut connections = self.connections.borrow_mut();
-        connections.retain(|addr, _| eager.contains(addr));
-        for (addr, conn) in prepared.connections {
-            if eager.contains(&addr) {
-                connections.entry(addr).or_insert(conn);
+        for (addr, conn) in opened {
+            if let std::collections::hash_map::Entry::Vacant(entry) = connections.entry(addr)
+                && (read == old_read || conn.set_read_timeout(read).is_ok())
+                && (write == old_write || conn.set_write_timeout(write).is_ok())
+            {
+                entry.insert(conn);
             }
         }
         self.notify_connections_changed(&connections);
     }
 
-    fn slot_map_changed(&self) {
-        self.slot_map_generation
-            .set(self.slot_map_generation.get().wrapping_add(1));
-    }
-
-    fn arm_periodic_refresh(&self, now: Instant) {
-        let interval = self.cluster_params.periodic_topology_refresh;
-        *self.next_periodic_refresh.borrow_mut() =
-            (!interval.is_zero()).then(|| now + interval.mul_f64(rng().random_range(0.75..1.25)));
-    }
-
-    /// Arms the error and periodic refresh deadlines. Called by every full
-    /// refresh, before it runs, for the same reason as
-    /// [`Self::arm_slot_refresh_deadline`].
-    fn arm_topology_refresh_deadlines(&self) {
-        let now = Instant::now();
-        *self.next_error_refresh.borrow_mut() =
-            Some(now + ERROR_REFRESH_FLOOR.mul_f64(rng().random_range(0.5..1.5)));
-        self.arm_periodic_refresh(now);
-    }
-
-    // Query a node to discover slot-> master mappings.
-    fn refresh_slots(&self) -> RedisResult<()> {
-        self.arm_slot_refresh_deadline();
-        self.arm_topology_refresh_deadlines();
-        let mut new_slots = self.create_new_slots()?;
-
-        if let Some(ref strategy) = self.routing_strategy {
-            if strategy.requires_node_availability_zones() {
-                let zones = self.discover_node_availability_zones(strategy.as_ref(), &new_slots);
-                new_slots.set_node_availability_zones(zones);
-            }
-
-            let topology = new_slots.topology();
-            strategy.on_topology_changed(topology.clone());
-
-            let mut nodes = strategy
-                .eager_connection_nodes(&topology)
-                .unwrap_or_else(|| new_slots.values().flatten().cloned().collect());
-            let mut nodes = nodes.drain().collect::<Vec<_>>();
-            nodes.sort_unstable();
-            nodes.dedup();
-
-            *self.slots.borrow_mut() = new_slots;
-            self.slot_map_changed();
-            self.refresh_connections(nodes);
-            return Ok(());
-        }
-
-        let mut nodes = new_slots.values().flatten().cloned().collect::<Vec<_>>();
-        nodes.sort_unstable();
-        nodes.dedup();
-
-        *self.slots.borrow_mut() = new_slots;
-        self.slot_map_changed();
-        self.refresh_connections(nodes);
-
-        Ok(())
-    }
-
     fn refresh_connections(&self, nodes: Vec<NodeAddress>) {
         let mut connections = self.connections.borrow_mut();
-
-        // Build a work item per node, salvaging any existing connection so the
-        // worker can try to reuse it before opening a fresh one.
-        let mut work: Vec<(NodeAddress, Option<C>)> = nodes
+        let work = nodes
             .into_iter()
             .map(|addr| {
-                let connection = connections.remove(&addr);
-                (addr, connection)
+                let existing = connections.remove(&addr);
+                (addr, existing)
             })
             .collect();
-        let node_count = work.len();
-
-        // Opening connections is dominated by network round-trips (TCP connect +
-        // READONLY + PING), and each node is independent. Doing them one-at-a-time
-        // serializes a large cluster's startup into seconds; instead we fan the
-        // work out across a bounded pool of scoped threads so the connects overlap.
-        // Reading these out of their `RefCell`s up front lets the workers borrow
-        // them without touching `&self`'s non-`Sync` interior.
-        let read_timeout = *self.read_timeout.borrow();
-        let write_timeout = *self.write_timeout.borrow();
-        let cluster_params = &self.cluster_params;
-
-        let mut refreshed: HashMap<NodeAddress, C> = HashMap::with_capacity(node_count);
-
-        if node_count > 0 {
-            // Cap concurrency so we don't spawn an unbounded thread/FD burst for
-            // very large clusters; round-robin nodes into that many buckets.
-            let worker_count = node_count.min(MAX_CONCURRENT_CONNECTS);
-            let mut buckets: Vec<Vec<(NodeAddress, Option<C>)>> =
-                (0..worker_count).map(|_| Vec::new()).collect();
-            for (i, item) in work.drain(..).enumerate() {
-                buckets[i % worker_count].push(item);
-            }
-
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = buckets
-                    .into_iter()
-                    .map(|bucket| {
-                        scope.spawn(move || {
-                            let mut opened = Vec::with_capacity(bucket.len());
-                            for (addr, existing) in bucket {
-                                // Reuse a still-healthy existing connection if we have one.
-                                let bound = cluster_params.connection_timeout;
-                                if let Some(mut conn) = existing {
-                                    if with_refresh_timeout(
-                                        &mut conn,
-                                        bound,
-                                        read_timeout,
-                                        C::check_connection,
-                                    ) {
-                                        opened.push((addr, conn));
-                                        continue;
-                                    }
-                                }
-
-                                if let Ok(mut conn) = connect_node::<C>(
-                                    &addr,
-                                    cluster_params,
-                                    read_timeout,
-                                    write_timeout,
-                                ) {
-                                    if with_refresh_timeout(
-                                        &mut conn,
-                                        bound,
-                                        read_timeout,
-                                        C::check_connection,
-                                    ) {
-                                        opened.push((addr, conn));
-                                    }
-                                }
-                            }
-                            opened
-                        })
-                    })
-                    .collect();
-
-                for handle in handles {
-                    // A panicking worker just drops its nodes; this matches the
-                    // previous best-effort behavior of skipping unreachable nodes.
-                    if let Ok(opened) = handle.join() {
-                        refreshed.extend(opened);
-                    }
-                }
-            });
-        }
-
-        *connections = refreshed;
+        *connections = open_node_connections(
+            work,
+            &self.cluster_params,
+            (*self.read_timeout.borrow(), *self.write_timeout.borrow()),
+            MAX_CONCURRENT_CONNECTS,
+        );
         self.notify_connections_changed(&connections);
     }
 
@@ -944,43 +846,17 @@ where
     /// fallback for a cluster that really does run with partial coverage.
     /// When no connected node answers, the seed nodes are asked too.
     fn create_new_slots(&self) -> RedisResult<SlotMap> {
-        let mut best: Option<(usize, Vec<SlotRange>)> = None;
-        let mut last_error = None;
+        let mut discovery = SlotDiscovery::default();
         let (bound, configured) = (
             self.cluster_params.connection_timeout,
             *self.read_timeout.borrow(),
         );
-        let mut consider = |addr: &NodeAddress, conn: &mut C| -> bool {
+        let mut consider = |addr: &NodeAddress, conn: &mut C| {
             let reply = with_refresh_timeout(conn, bound, configured, |conn| {
                 conn.req_command(&slot_cmd())
             });
-            let parsed = reply.and_then(|value| {
-                parse_slots(
-                    value,
-                    addr.host(),
-                    self.cluster_params.replica_filter.as_deref(),
-                )
-            });
-            match parsed {
-                Ok(slots) => {
-                    let covered = slots
-                        .iter()
-                        .map(|range| usize::from(range.end - range.start) + 1)
-                        .sum::<usize>();
-                    let complete = covered >= usize::from(SLOT_SIZE);
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_covered, _)| covered > *best_covered)
-                    {
-                        best = Some((covered, slots));
-                    }
-                    complete
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                    false
-                }
-            }
+            discovery.consider(reply, addr, &self.cluster_params);
+            discovery.is_complete()
         };
 
         let found_complete = self
@@ -989,7 +865,7 @@ where
             .iter_mut()
             .any(|(addr, conn)| consider(addr, conn));
         if !found_complete {
-            for info in &self.initial_nodes {
+            for info in self.topology.initial_nodes() {
                 let Ok(addr) = NodeAddress::try_from(&info.addr) else {
                     continue;
                 };
@@ -1001,15 +877,16 @@ where
             }
         }
 
-        match best {
-            Some((covered, slots)) if covered > 0 => Ok(SlotMap::from_slots(slots)),
-            _ => Err(last_error.unwrap_or_else(|| {
-                RedisError::from((
-                    ErrorKind::Client,
-                    "Slot refresh error. didn't get any slots from server",
-                ))
-            })),
-        }
+        discovery.finish()
+    }
+
+    fn zone_discovery_cache(
+        &self,
+        strategy: &dyn ReadRoutingStrategy,
+    ) -> Arc<dyn NodeAvailabilityZoneDiscoveryCache> {
+        strategy
+            .node_availability_zone_discovery_cache()
+            .unwrap_or_else(|| self.topology.az_discovery.clone())
     }
 
     fn discover_node_availability_zones(
@@ -1018,9 +895,7 @@ where
         slots: &SlotMap,
     ) -> std::collections::HashMap<NodeAddress, ArcStr> {
         let nodes = Self::nodes_for_availability_zone_discovery(slots);
-        let cache = strategy
-            .node_availability_zone_discovery_cache()
-            .unwrap_or_else(|| self.az_discovery.clone());
+        let cache = self.zone_discovery_cache(strategy);
         let mut best_zones = cache.cached_zones(&nodes);
 
         if Self::zones_cover_all_nodes(&best_zones, &nodes) {
@@ -1244,9 +1119,9 @@ where
     fn get_connection<'a>(
         &self,
         connections: &'a mut HashMap<NodeAddress, C>,
+        slots: &SlotMap,
         route: &Route,
     ) -> (NodeAddress, RedisResult<&'a mut C>) {
-        let slots = self.slots.borrow();
         if let Some(addr) = slots.slot_addr_for_route(route, self.routing_strategy.as_deref()) {
             (addr.clone(), self.get_connection_by_addr(connections, addr))
         } else {
@@ -1259,6 +1134,7 @@ where
     fn get_connection_excluding<'a>(
         &self,
         connections: &'a mut HashMap<NodeAddress, C>,
+        slots: &SlotMap,
         route: &Route,
         excluded_nodes: &mut Vec<NodeAddress>,
         mut preferred_addr: Option<NodeAddress>,
@@ -1266,6 +1142,7 @@ where
         if route.slot_addr() == SlotAddr::ReplicaRequired {
             return self.get_connection_excluding_slow(
                 connections,
+                slots,
                 route,
                 excluded_nodes,
                 preferred_addr,
@@ -1274,8 +1151,7 @@ where
 
         if excluded_nodes.is_empty() {
             let addr = preferred_addr.take().or_else(|| {
-                self.slots
-                    .borrow()
+                slots
                     .slot_addr_for_route(route, self.routing_strategy.as_deref())
                     .cloned()
             });
@@ -1285,12 +1161,19 @@ where
             }
         }
 
-        self.get_connection_excluding_slow(connections, route, excluded_nodes, preferred_addr)
+        self.get_connection_excluding_slow(
+            connections,
+            slots,
+            route,
+            excluded_nodes,
+            preferred_addr,
+        )
     }
 
     fn get_connection_excluding_slow<'a>(
         &self,
         connections: &'a mut HashMap<NodeAddress, C>,
+        slots: &SlotMap,
         route: &Route,
         excluded_nodes: &mut Vec<NodeAddress>,
         mut preferred_addr: Option<NodeAddress>,
@@ -1299,7 +1182,6 @@ where
 
         loop {
             let addr = {
-                let slots = self.slots.borrow();
                 preferred_addr
                     .take()
                     .filter(|addr| !excluded_nodes.contains(addr))
@@ -1429,6 +1311,7 @@ where
     /// sleep-and-retry behavior rather than failing for lack of a node.
     fn reroute_unavailable_read(
         &self,
+        slots: &SlotMap,
         route: &Route,
         addr: &NodeAddress,
         excluded_nodes: &mut Vec<NodeAddress>,
@@ -1440,9 +1323,7 @@ where
         if newly_excluded {
             excluded_nodes.push(addr.clone());
         }
-        let has_alternative = self
-            .slots
-            .borrow()
+        let has_alternative = slots
             .slot_addr_for_route_excluding(route, self.routing_strategy.as_deref(), excluded_nodes)
             .is_some();
         if !has_alternative && newly_excluded {
@@ -1490,9 +1371,19 @@ where
         }
     }
 
-    fn get_addr_for_cmd(&self, cmd: &Cmd) -> RedisResult<NodeAddress> {
-        let slots = self.slots.borrow();
+    fn acquire_redirect_target(&self, addr: &NodeAddress) -> RedisResult<()> {
+        let mut connections = self.connections.borrow_mut();
+        if connections.get(addr).is_some_and(|conn| !conn.is_open()) {
+            if !*self.auto_reconnect.borrow() {
+                return Err(closed_connection_error());
+            }
+            connections.remove(addr);
+            self.notify_connections_changed(&connections);
+        }
+        self.ensure_connection_by_addr(&mut connections, addr)
+    }
 
+    fn get_addr_for_cmd(&self, cmd: &Cmd, slots: &SlotMap) -> RedisResult<NodeAddress> {
         let addr_for_slot = |route: Route| -> Option<NodeAddress> {
             slots
                 .slot_addr_for_route(&route, self.routing_strategy.as_deref())
@@ -1531,7 +1422,12 @@ where
     /// told us to follow. That redirect wins over the slot map, and an `ASK`
     /// redirect also gets an `ASKING` written into the pipe immediately before
     /// the command it applies to.
-    fn map_cmds_to_nodes(&self, cmds: &[Cmd], pending: &[PendingCmd]) -> RedisResult<Vec<NodeCmd>> {
+    fn map_cmds_to_nodes(
+        &self,
+        cmds: &[Cmd],
+        pending: &[PendingCmd],
+        slots: &SlotMap,
+    ) -> RedisResult<Vec<NodeCmd>> {
         let mut cmd_map: HashMap<NodeAddress, NodeCmd> = HashMap::new();
 
         for pending_cmd in pending {
@@ -1539,7 +1435,7 @@ where
             let (addr, is_asking) = match &pending_cmd.redirect {
                 Some(Redirect::Moved(addr)) => (addr.clone(), false),
                 Some(Redirect::Ask(addr)) => (addr.clone(), true),
-                None => (self.get_addr_for_cmd(cmd)?, false),
+                None => (self.get_addr_for_cmd(cmd, slots)?, false),
             };
             let nc = cmd_map
                 .entry(addr.clone())
@@ -1584,6 +1480,13 @@ where
     }
 
     fn execute_on_all_nodes(&self, input: Input) -> Vec<RedisResult<(NodeAddress, Value)>> {
+        let addresses = self
+            .routing_snapshot()
+            .slots
+            .addresses_for_all_nodes()
+            .into_iter()
+            .cloned()
+            .collect();
         let preserved_connections = self.routing_strategy.as_ref().map(|_| {
             self.connections
                 .borrow()
@@ -1591,13 +1494,6 @@ where
                 .cloned()
                 .collect::<HashSet<_>>()
         });
-        let addresses = self
-            .slots
-            .borrow()
-            .addresses_for_all_nodes()
-            .into_iter()
-            .cloned()
-            .collect();
         let results = self.execute_on_all(input, addresses);
         if let Some(preserved_connections) = preserved_connections {
             self.prune_to_eager_connections(&preserved_connections);
@@ -1609,8 +1505,8 @@ where
         let Some(strategy) = &self.routing_strategy else {
             return;
         };
-        let topology = self.slots.borrow().topology();
-        let Some(eager_nodes) = strategy.eager_connection_nodes(&topology) else {
+        let snapshot = self.routing_snapshot();
+        let Some(eager_nodes) = strategy.eager_connection_nodes(snapshot.topology()) else {
             return;
         };
         let mut connections = self.connections.borrow_mut();
@@ -1622,8 +1518,8 @@ where
 
     fn execute_on_all_primaries(&self, input: Input) -> Vec<RedisResult<(NodeAddress, Value)>> {
         let addresses = self
+            .routing_snapshot()
             .slots
-            .borrow()
             .addresses_for_all_primaries()
             .into_iter()
             .cloned()
@@ -1639,9 +1535,9 @@ where
         routes
             .iter()
             .map(|(route, indices)| {
-                let addr = self
+                let snapshot = self.routing_snapshot();
+                let addr = snapshot
                     .slots
-                    .borrow()
                     .slot_addr_for_route(route, self.routing_strategy.as_deref())
                     .cloned()
                     .ok_or(RedisError::from((
@@ -1651,6 +1547,7 @@ where
                 let cmd =
                     crate::cluster_routing::command_for_multi_slot_indices(&input, indices.iter());
                 let response = if self.uses_read_fallback(route) {
+                    drop(snapshot);
                     let routing = Some(RoutingInfo::SingleNode(
                         SingleNodeRoutingInfo::SpecificNode(*route),
                     ));
@@ -1658,9 +1555,23 @@ where
                 } else {
                     // Stateful strategies must dispatch the address selected above instead of
                     // resolving the route a second time.
-                    let mut connections = self.connections.borrow_mut();
-                    self.get_connection_by_addr(&mut connections, &addr)
-                        .and_then(|connection| Input::Cmd(&cmd).send(connection))
+                    let response = {
+                        let mut connections = self.connections.borrow_mut();
+                        self.get_connection_by_addr(&mut connections, &addr)
+                            .and_then(|connection| Input::Cmd(&cmd).send(connection))
+                    };
+                    if let Err(err) = &response
+                        && matches!(err.retry_method(), RetryMethod::MovedRedirect)
+                        && let Some((slot, target)) = moved_target(err)
+                        && self
+                            .connections
+                            .borrow()
+                            .get(&target)
+                            .is_some_and(C::is_open)
+                    {
+                        self.topology.record_moved(&snapshot, [(slot, target)]);
+                    }
+                    response
                 };
                 response.map(|res| match res {
                     Output::Single(value) => (addr, value),
@@ -1791,6 +1702,21 @@ where
     #[allow(clippy::unnecessary_unwrap)]
     fn request(&self, input: Input, route_option: Option<RoutingInfo>) -> RedisResult<Output> {
         self.refresh_slots_if_due();
+        self.apply_deferred_pipeline_moves(|| {
+            let (single, multiple) = match &route_option {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                    (Some(route.slot()), &[][..])
+                }
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::MultiSlot((routes, _)),
+                    _,
+                ))) => (None, routes.as_slice()),
+                _ => (None, &[][..]),
+            };
+            single
+                .into_iter()
+                .chain(multiple.iter().map(|(route, _)| route.slot()))
+        });
         if self.read_fallback_enabled {
             self.request_inner::<true, false>(input, route_option, None)
         } else {
@@ -1827,20 +1753,15 @@ where
 
         let mut retries = 0;
         let mut redirected = None::<Redirect>;
-        let mut pending_moved_hint = None::<(u16, NodeAddress)>;
+        let mut pending_moved_hint = None::<(Arc<TopologySnapshot>, u16, NodeAddress)>;
         let mut excluded_read_nodes = Vec::new();
 
         loop {
-            if let Some((slot, addr)) = pending_moved_hint.take() {
+            if let Some((observed, slot, addr)) = pending_moved_hint.take() {
                 // A MOVED target may already have left the cluster or be unreachable
                 // from this client. Publishing it before connecting would poison the
                 // shared slot map for later requests.
-                let acquired = {
-                    let mut connections = self.connections.borrow_mut();
-                    self.get_connection_by_addr(&mut connections, &addr)
-                        .map(|_| ())
-                };
-                if let Err(err) = acquired {
+                if let Err(err) = self.acquire_redirect_target(&addr) {
                     if !*self.auto_reconnect.borrow()
                         || matches!(err.retry_method(), RetryMethod::NoRetry)
                     {
@@ -1856,10 +1777,11 @@ where
                     retries += 1;
                     continue;
                 }
-                self.slots.borrow_mut().update_slot(slot, addr);
-                self.slot_map_changed();
+                self.topology.record_moved(&observed, [(slot, addr)]);
                 self.refresh_slots_rate_limited()?;
             }
+
+            let snapshot = self.routing_snapshot();
 
             // A redirect targets a primary named by the server, not a read
             // chosen by the strategy, so only un-redirected attempts count
@@ -1888,12 +1810,29 @@ where
                 } else {
                     match &single_node_routing {
                         SingleNodeRoutingInfo::Random => {
-                            get_random_connection_or_error(&mut connections)
+                            // After joining a refresh, pruning may leave no
+                            // local socket until eager connections are ready.
+                            if connections.is_empty()
+                                && *self.auto_reconnect.borrow()
+                                && let Some(primary) = snapshot
+                                    .slots
+                                    .addresses_for_all_primaries()
+                                    .into_iter()
+                                    .choose(&mut rng())
+                            {
+                                (
+                                    primary.clone(),
+                                    self.get_connection_by_addr(&mut connections, primary),
+                                )
+                            } else {
+                                get_random_connection_or_error(&mut connections)
+                            }
                         }
                         SingleNodeRoutingInfo::SpecificNode(route) => {
                             if READ_FALLBACK && self.uses_read_fallback(route) {
                                 self.get_connection_excluding(
                                     &mut connections,
+                                    &snapshot.slots,
                                     route,
                                     &mut excluded_read_nodes,
                                     if HAS_PREFERRED_ADDR {
@@ -1903,7 +1842,7 @@ where
                                     },
                                 )
                             } else {
-                                self.get_connection(&mut connections, route)
+                                self.get_connection(&mut connections, &snapshot.slots, route)
                             }
                         }
                         SingleNodeRoutingInfo::ByAddress { host, port } => {
@@ -1911,9 +1850,11 @@ where
                             let conn = self.get_connection_by_addr(&mut connections, &address);
                             (address, conn)
                         }
-                        SingleNodeRoutingInfo::RandomPrimary => {
-                            self.get_connection(&mut connections, &Route::new_random_primary())
-                        }
+                        SingleNodeRoutingInfo::RandomPrimary => self.get_connection(
+                            &mut connections,
+                            &snapshot.slots,
+                            &Route::new_random_primary(),
+                        ),
                     }
                 };
                 // Preserve the failure phase: a connect timeout and a response
@@ -1949,7 +1890,7 @@ where
                     if err.kind() == ErrorKind::ClusterConnectionNotFound
                         && *self.auto_reconnect.borrow()
                     {
-                        for node in &self.initial_nodes {
+                        for node in self.topology.initial_nodes() {
                             let addr = NodeAddress::try_from(&node.addr)?;
                             if let Ok(mut conn) = self.connect(&addr) {
                                 if conn.check_connection() {
@@ -1972,16 +1913,14 @@ where
                             });
                         }
                         RetryMethod::MovedRedirect => {
-                            let moved_to = err.redirect_node().and_then(|(node, slot)| {
-                                NodeAddress::try_from(node).ok().map(|addr| (addr, slot))
-                            });
-                            match moved_to {
-                                Some((addr, slot)) => {
+                            match moved_target(&err) {
+                                Some((slot, addr)) => {
                                     // A reachable MOVED is authoritative about one
                                     // slot's new owner. Connect before publishing the
                                     // hint so an unreachable target cannot poison the
                                     // shared map for later requests.
-                                    pending_moved_hint = Some((slot, addr.clone()));
+                                    pending_moved_hint =
+                                        Some((Arc::clone(&snapshot), slot, addr.clone()));
                                     redirected = Some(Redirect::Moved(addr));
                                 }
                                 None => {
@@ -2003,6 +1942,7 @@ where
                                 && ReadOutcome::is_node_unavailable(&err)
                                 && read_route.is_some_and(|route| {
                                     self.reroute_unavailable_read(
+                                        &snapshot.slots,
                                         &route,
                                         &addr,
                                         &mut excluded_read_nodes,
@@ -2092,6 +2032,15 @@ where
     /// round trip per node rather than `N` sequential single-command requests.
     fn send_recv_and_retry_cmds(&self, cmds: &[Cmd]) -> RedisResult<Vec<Value>> {
         self.refresh_slots_if_due();
+        self.apply_deferred_pipeline_moves(|| {
+            cmds.iter()
+                .filter_map(|cmd| match RoutingInfo::for_routable(cmd) {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                        Some(route.slot())
+                    }
+                    _ => None,
+                })
+        });
         // Vector to hold the results, pre-populated with `Nil` values. This allows the original
         // cmd ordering to be re-established by inserting the response directly into the result
         // vector (e.g., results[10] = response).
@@ -2101,7 +2050,8 @@ where
         let mut retries = 0;
 
         loop {
-            let node_cmds = self.map_cmds_to_nodes(cmds, &pending)?;
+            let snapshot = self.routing_snapshot();
+            let node_cmds = self.map_cmds_to_nodes(cmds, &pending, &snapshot.slots)?;
             let (sent, failed, refresh_after_connect_failure) = self.send_all_commands(&node_cmds);
             let failed = self.recv_all_commands(&mut results, &node_cmds, &sent, failed);
             self.report_pipeline_outcomes(&node_cmds, &failed);
@@ -2151,6 +2101,7 @@ where
                     // from the initial pipeline were returned to the caller.
                     return Err(failure.error.clone());
                 }
+                drop(snapshot);
                 self.refresh_slots()?;
                 for failure in single_retries {
                     let retry_idx = failure.pending.idx;
@@ -2162,12 +2113,17 @@ where
             }
 
             if retries == self.cluster_params.retry_params.number_of_retries {
-                return Err(self.give_up_pipeline(failed));
+                return Err(self.give_up_pipeline(failed, &snapshot));
             }
             retries += 1;
 
-            pending =
-                self.plan_pipeline_retry(cmds, failed, retries, refresh_after_connect_failure)?;
+            pending = self.plan_pipeline_retry(
+                cmds,
+                failed,
+                retries,
+                refresh_after_connect_failure,
+                &snapshot,
+            )?;
         }
     }
 
@@ -2184,13 +2140,16 @@ where
     /// terminal failure if there is one, else the earliest command's — rather
     /// than whichever node happened to iterate first out of a HashMap, where a
     /// retryable MOVED could mask a NoRetry error.
-    fn give_up_pipeline(&self, failed: Vec<PipelineCmdFailure>) -> RedisError {
+    fn give_up_pipeline(
+        &self,
+        failed: Vec<PipelineCmdFailure>,
+        snapshot: &Arc<TopologySnapshot>,
+    ) -> RedisError {
         let mut moved_hints = HashMap::new();
         let mut conflicting_moved_slots = HashSet::new();
         for failure in &failed {
             if matches!(failure.error.retry_method(), RetryMethod::MovedRedirect)
-                && let Some((node, slot)) = failure.error.redirect_node()
-                && let Ok(addr) = NodeAddress::try_from(node)
+                && let Some((slot, addr)) = moved_target(&failure.error)
             {
                 Self::record_moved_hint(
                     &mut moved_hints,
@@ -2200,10 +2159,7 @@ where
                 );
             }
         }
-        if !moved_hints.is_empty() {
-            self.slots.borrow_mut().update_slots(moved_hints);
-            self.slot_map_changed();
-        }
+        self.remember_terminal_pipeline_moves(snapshot, moved_hints);
 
         failed
             .into_iter()
@@ -2243,6 +2199,92 @@ where
         }
     }
 
+    fn remember_terminal_pipeline_moves(
+        &self,
+        snapshot: &Arc<TopologySnapshot>,
+        mut hints: HashMap<u16, NodeAddress>,
+    ) {
+        if hints.is_empty() {
+            return;
+        }
+        let mut verified = Vec::new();
+        {
+            let connections = self.connections.borrow();
+            hints.retain(|&slot, address| {
+                if connections.get(address).is_some_and(C::is_open) {
+                    verified.push((slot, address.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.topology.record_moved(snapshot, verified);
+        // An exhausted pipeline must return without dialing new destinations.
+        // Retain the latest failed batch's unverified hints locally until
+        // another request uses those slots.
+        if !hints.is_empty() && *self.auto_reconnect.borrow() {
+            self.deferred_pipeline_moves
+                .set(Some(DeferredPipelineMoves {
+                    snapshot: Arc::clone(snapshot),
+                    hints,
+                }));
+        }
+    }
+
+    fn apply_deferred_pipeline_moves<I: IntoIterator<Item = u16>>(
+        &self,
+        request_slots: impl FnOnce() -> I,
+    ) {
+        let Some(mut deferred) = self.deferred_pipeline_moves.take() else {
+            return;
+        };
+        if !*self.auto_reconnect.borrow() {
+            return;
+        }
+
+        let mut relevant: HashMap<_, _> = request_slots()
+            .into_iter()
+            .filter_map(|slot| deferred.hints.remove(&slot).map(|address| (slot, address)))
+            .collect();
+        if !relevant.is_empty() {
+            let current = self.topology.snapshot();
+            if current.refresh_generation != deferred.snapshot.refresh_generation {
+                return;
+            }
+            relevant.retain(|&slot, address| {
+                let owner = current.slots.primary_for_slot(slot);
+                owner != Some(&*address) && owner == deferred.snapshot.slots.primary_for_slot(slot)
+            });
+            self.validate_pipeline_moves(&mut relevant);
+            // A full discovery may also finish while a target is being dialed.
+            self.topology
+                .record_deferred_moved(&deferred.snapshot, relevant);
+        }
+        if !deferred.hints.is_empty() {
+            self.deferred_pipeline_moves.set(Some(deferred));
+        }
+    }
+
+    /// Validate each destination once after draining all pipeline replies.
+    fn validate_pipeline_moves(
+        &self,
+        hints: &mut HashMap<u16, NodeAddress>,
+    ) -> HashMap<NodeAddress, RedisError> {
+        let mut targets = HashMap::new();
+        for address in hints.values() {
+            targets
+                .entry(address)
+                .or_insert_with(|| self.acquire_redirect_target(address));
+        }
+        let unreachable: HashMap<_, _> = targets
+            .into_iter()
+            .filter_map(|(address, result)| result.err().map(|err| (address.clone(), err)))
+            .collect();
+        hints.retain(|_, address| !unreachable.contains_key(address));
+        unreachable
+    }
+
     /// Turn one attempt's failures into the next attempt's pending set, applying
     /// the recovery that each error calls for.
     ///
@@ -2258,6 +2300,7 @@ where
         failed: Vec<PipelineCmdFailure>,
         retries: u32,
         refresh_after_connect_failure: bool,
+        snapshot: &Arc<TopologySnapshot>,
     ) -> RedisResult<Vec<PendingCmd>> {
         let mut pending = Vec::with_capacity(failed.len());
         let mut refresh_now = false;
@@ -2291,11 +2334,8 @@ where
                     pending.push(failed_cmd);
                 }
                 RetryMethod::MovedRedirect => {
-                    let moved_to = err.redirect_node().and_then(|(node, slot)| {
-                        NodeAddress::try_from(node).ok().map(|addr| (addr, slot))
-                    });
-                    match moved_to {
-                        Some((addr, slot)) => {
+                    match moved_target(&err) {
+                        Some((slot, addr)) => {
                             // A MOVED is authoritative about one slot's new owner,
                             // so collect it instead of discarding it and asking the
                             // cluster to describe all 16384 slots again. Identical
@@ -2341,7 +2381,7 @@ where
                         && failed_cmd.redirect.is_none()
                         && ReadOutcome::is_node_unavailable(&err)
                         && self
-                            .get_addr_for_cmd(&cmds[failed_cmd.idx])
+                            .get_addr_for_cmd(&cmds[failed_cmd.idx], &snapshot.slots)
                             .is_ok_and(|next| next != addr);
                     if !rerouted {
                         // One shared sleep per round: every command that asked
@@ -2371,12 +2411,27 @@ where
             }
         }
 
-        if !moved_hints.is_empty() {
-            self.slots.borrow_mut().update_slots(moved_hints);
-            self.slot_map_changed();
+        if let Some(err) = terminal_error {
+            self.remember_terminal_pipeline_moves(snapshot, moved_hints);
+            return Err(err);
         }
-        let unreachable_redirect_targets =
+
+        let failed_redirects = self.validate_pipeline_moves(&mut moved_hints);
+        self.topology.record_moved(snapshot, moved_hints);
+        let auto_reconnect = *self.auto_reconnect.borrow();
+        if let Some(err) = pending
+            .iter()
+            .filter_map(|cmd| match &cmd.redirect {
+                Some(Redirect::Moved(addr)) => failed_redirects.get(addr),
+                _ => None,
+            })
+            .find(|err| !auto_reconnect || matches!(err.retry_method(), RetryMethod::NoRetry))
+        {
+            return Err(err.clone());
+        }
+        let mut unreachable_redirect_targets =
             self.recover_pipeline_connections(&reconnect, &reconnect_from_initial);
+        unreachable_redirect_targets.extend(failed_redirects.into_keys());
         if !unreachable_redirect_targets.is_empty() {
             // A redirect pinned to a node we cannot reach would stick for the
             // whole retry budget, overriding whatever the slot map learns in the
@@ -2388,10 +2443,6 @@ where
                 cmd.unpin_if_target_in(&unreachable_redirect_targets);
             }
             refresh_now = true;
-        }
-
-        if let Some(err) = terminal_error {
-            return Err(err);
         }
 
         if refresh_now {
@@ -2721,6 +2772,7 @@ impl<C: Connect + ConnectionLike + Send + 'static> ConnectionLike for ClusterCon
     }
 
     fn check_connection(&mut self) -> bool {
+        drop(self.routing_snapshot());
         let mut connections = self.connections.borrow_mut();
         for conn in connections.values_mut() {
             if !conn.check_connection() {
@@ -2826,41 +2878,30 @@ impl NodeCmd {
     }
 }
 
-/// Open a single connection to `node` and prepare it for cluster use.
-///
-/// This is a free function (rather than a `ClusterConnection` method) so it can
-/// run on a worker thread during parallel connection refresh without borrowing
-/// `&self`, which holds non-`Sync` `RefCell` state. The read/write timeouts are
-/// passed in by value so callers can read them out of their `RefCell`s up front.
-/// Fetches a topology for [`ClusterConnection::spawn_background_topology`],
-/// on its own thread and with its own connections, all bounded by the
-/// connection timeout.
-///
-/// Uses the first node whose `CLUSTER SLOTS` covers every slot (the same rule
-/// as `create_new_slots`), attaches availability zones for nodes the shared
-/// discovery cache does not know yet, and opens connections to the eager nodes
-/// the cluster connection lacks, so installing the result needs no I/O.
-fn prepare_topology<C: ConnectionLike + Connect + Send>(
-    params: &ClusterParams,
-    candidates: Vec<NodeAddress>,
-    connected: &HashSet<NodeAddress>,
-    (read_timeout, write_timeout): (Option<Duration>, Option<Duration>),
-    strategy: Option<Box<dyn ReadRoutingStrategy>>,
-    zone_cache: Option<Arc<dyn NodeAvailabilityZoneDiscoveryCache>>,
-) -> RedisResult<PreparedTopology<C>> {
-    let bound = params.connection_timeout;
-    let mut best: Option<(usize, Vec<SlotRange>, NodeAddress, C)> = None;
-    let mut last_error = None;
-    for addr in candidates {
-        let mut conn = match connect_node::<C>(&addr, params, Some(bound), Some(bound)) {
-            Ok(conn) => conn,
-            Err(err) => {
-                last_error = Some(err);
-                continue;
-            }
-        };
-        let parsed = conn
-            .req_command(&slot_cmd())
+fn moved_target(error: &RedisError) -> Option<(u16, NodeAddress)> {
+    let (address, slot) = error.redirect_node()?;
+    if slot >= SLOT_SIZE {
+        return None;
+    }
+    Some((slot, NodeAddress::try_from(address).ok()?))
+}
+
+#[derive(Default)]
+struct SlotDiscovery {
+    slots: Vec<SlotRange>,
+    covered: usize,
+    last_error: Option<RedisError>,
+}
+
+impl SlotDiscovery {
+    /// Keep the reply with the best coverage. Returns true when this reply wins.
+    fn consider(
+        &mut self,
+        reply: RedisResult<Value>,
+        addr: &NodeAddress,
+        params: &ClusterParams,
+    ) -> bool {
+        let parsed = reply
             .and_then(|value| parse_slots(value, addr.host(), params.replica_filter.as_deref()));
         match parsed {
             Ok(slots) => {
@@ -2868,40 +2909,65 @@ fn prepare_topology<C: ConnectionLike + Connect + Send>(
                     .iter()
                     .map(|range| usize::from(range.end - range.start) + 1)
                     .sum::<usize>();
-                let complete = covered >= usize::from(SLOT_SIZE);
-                if best
-                    .as_ref()
-                    .is_none_or(|(best_covered, ..)| covered > *best_covered)
-                {
-                    best = Some((covered, slots, addr, conn));
-                }
-                if complete {
-                    break;
+                if covered > self.covered {
+                    self.covered = covered;
+                    self.slots = slots;
+                    return true;
                 }
             }
-            Err(err) => last_error = Some(err),
+            Err(err) => self.last_error = Some(err),
         }
+        false
     }
-    let Some((covered, slots, source_addr, mut source)) = best else {
-        return Err(last_error.unwrap_or_else(|| {
+
+    fn is_complete(&self) -> bool {
+        self.covered >= usize::from(SLOT_SIZE)
+    }
+
+    fn finish(self) -> RedisResult<SlotMap> {
+        if self.covered > 0 {
+            return Ok(SlotMap::from_slots(self.slots));
+        }
+        Err(self.last_error.unwrap_or_else(|| {
             RedisError::from((
                 ErrorKind::Client,
                 "Slot refresh error. didn't get any slots from server",
             ))
-        }));
-    };
-    if covered == 0 {
-        return Err(RedisError::from((
-            ErrorKind::Client,
-            "Slot refresh error. didn't get any slots from server",
-        )));
+        }))
     }
-    let mut new_slots = SlotMap::from_slots(slots);
-    let mut nodes: Vec<NodeAddress> = new_slots.values().flatten().cloned().collect();
-    nodes.sort_unstable();
-    nodes.dedup();
+}
 
+/// Discover topology using independent probe connections on a background thread.
+fn discover_topology<C: ConnectionLike + Connect>(
+    params: &ClusterParams,
+    candidates: Vec<NodeAddress>,
+    zone_cache: Option<Arc<dyn NodeAvailabilityZoneDiscoveryCache>>,
+) -> RedisResult<SlotMap> {
+    let bound = params.connection_timeout;
+    let mut discovery = SlotDiscovery::default();
+    let mut source = None;
+    for addr in candidates {
+        let mut conn = match connect_node::<C>(&addr, params, Some(bound), Some(bound)) {
+            Ok(conn) => conn,
+            Err(err) => {
+                discovery.last_error = Some(err);
+                continue;
+            }
+        };
+        if discovery.consider(conn.req_command(&slot_cmd()), &addr, params) {
+            source = Some((addr, conn));
+        }
+        if discovery.is_complete() {
+            break;
+        }
+    }
+
+    let mut new_slots = discovery.finish()?;
     if let Some(cache) = zone_cache {
+        let (source_addr, mut source) = source.expect("topology has a source node");
+        let mut nodes: Vec<_> = new_slots.values().flatten().cloned().collect();
+        nodes.sort_unstable();
+        nodes.dedup();
         let mut zones = cache.cached_zones(&nodes);
         let missing = |zones: &std::collections::HashMap<NodeAddress, ArcStr>| {
             nodes
@@ -2939,43 +3005,55 @@ fn prepare_topology<C: ConnectionLike + Connect + Send>(
         new_slots.set_node_availability_zones(zones);
     }
 
-    let topology = new_slots.topology();
-    let eager: Vec<NodeAddress> = strategy
-        .as_deref()
-        .and_then(|strategy| {
-            strategy.on_topology_changed(topology.clone());
-            strategy.eager_connection_nodes(&topology)
-        })
-        .map(|nodes| nodes.into_iter().collect())
-        .unwrap_or(nodes);
-    let to_open: Vec<NodeAddress> = eager
-        .into_iter()
-        .filter(|node| !connected.contains(node))
-        .collect();
-    // Match the bounded fan-out used by refresh_connections, with a smaller
-    // background limit so a large topology does not create one thread per node.
-    let worker_count = to_open.len().min(MAX_BACKGROUND_CONCURRENT_CONNECTS);
-    let mut buckets: Vec<Vec<NodeAddress>> = (0..worker_count).map(|_| Vec::new()).collect();
-    for (i, addr) in to_open.into_iter().enumerate() {
-        buckets[i % worker_count].push(addr);
+    Ok(new_slots)
+}
+
+/// Open or reuse node connections with bounded parallelism.
+fn open_node_connections<C: ConnectionLike + Connect + Send>(
+    work: Vec<(NodeAddress, Option<C>)>,
+    params: &ClusterParams,
+    (read_timeout, write_timeout): (Option<Duration>, Option<Duration>),
+    max_workers: usize,
+) -> HashMap<NodeAddress, C> {
+    let worker_count = work.len().min(max_workers);
+    if worker_count == 0 {
+        return HashMap::new();
     }
-    let connections = std::thread::scope(|scope| {
+    let mut buckets: Vec<Vec<_>> = (0..worker_count).map(|_| Vec::new()).collect();
+    for (i, item) in work.into_iter().enumerate() {
+        buckets[i % worker_count].push(item);
+    }
+
+    thread::scope(|scope| {
         let handles: Vec<_> = buckets
             .into_iter()
             .map(|bucket| {
                 scope.spawn(move || {
                     let mut opened = Vec::with_capacity(bucket.len());
-                    for addr in bucket {
-                        if let Ok(mut conn) =
-                            connect_node::<C>(&addr, params, read_timeout, write_timeout)
-                            && with_refresh_timeout(
+                    let bound = params.connection_timeout;
+                    for (addr, existing) in bucket {
+                        if let Some(mut conn) = existing {
+                            if with_refresh_timeout(
                                 &mut conn,
                                 bound,
                                 read_timeout,
                                 C::check_connection,
-                            )
+                            ) {
+                                opened.push((addr, conn));
+                                continue;
+                            }
+                        }
+                        if let Ok(mut conn) =
+                            connect_node::<C>(&addr, params, read_timeout, write_timeout)
                         {
-                            opened.push((addr, conn));
+                            if with_refresh_timeout(
+                                &mut conn,
+                                bound,
+                                read_timeout,
+                                C::check_connection,
+                            ) {
+                                opened.push((addr, conn));
+                            }
                         }
                     }
                     opened
@@ -2984,13 +3062,9 @@ fn prepare_topology<C: ConnectionLike + Connect + Send>(
             .collect();
         handles
             .into_iter()
-            .filter_map(|h| h.join().ok())
+            .filter_map(|handle| handle.join().ok())
             .flatten()
             .collect()
-    });
-    Ok(PreparedTopology {
-        slots: new_slots,
-        connections,
     })
 }
 
